@@ -1,6 +1,69 @@
 # player-tracking
 Track a player's positioning on the pitch and produce a heat map
 
+## Configure a run for each video
+
+Each command below has its own inputs and options. Change the values in that
+command for the video you are processing. The shell variables are just a way to
+reuse the same video path and output folder across commands. They do not set
+options for every script automatically. Run from the repository root and quote
+paths that contain spaces.
+
+### `video_to_frames.py`
+
+Configure the video path, output root, team codes, date, and extraction mode on
+this command. Team codes must be three letters. The default mode is `full`, which
+saves every frame. `light` samples about 4 fps and adds `light_` to the generated
+match-folder name. Frame filenames retain source-video frame numbers.
+
+```sh
+VIDEO="/path/to/game.mp4"
+OUT="outputs/game"
+
+.venv/bin/python src/video_to_frames.py "$VIDEO" "$OUT" \
+  --team1 BAR --team2 INT --date 2026-11-29 --mode light
+```
+
+The example creates `$OUT/light_BAR_INT_2026-11-29`. Replace the team codes and
+date for your game. Use `--mode full` or omit `--mode` to extract every frame.
+
+### `calibration.py`
+
+Configure this command's video argument, calibration output filename, PnLCalib
+checkout, keypoint weights, and line weights. Calibrate the same source video
+used by `video_to_frames.py`.
+
+```sh
+.venv/reid/bin/python src/calibration.py "$VIDEO" "$OUT/calibration.jsonl" \
+  --pnlcalib "/path/to/PnLCalib" \
+  --weights-kp "/path/to/SV_kp" --weights-line "/path/to/SV_lines"
+```
+
+Optional calibration settings are `--grid-step` in metres (default `2`) and
+`--device` (default `cpu`).
+
+### `detect_players.py`
+
+Configure this command's frame-folder argument, calibration JSONL, output path,
+model ID, and player-class labels. The frame folder is the exact directory
+created by the extraction command, including `light_` when using light mode.
+The model ID defaults to `futbol-players/6` unless `ROBOFLOW_MODEL_ID` is set.
+
+```sh
+set -a
+source .env
+set +a
+
+GAME="$OUT/light_BAR_INT_2026-11-29"
+.venv/bin/python src/detect_players.py "$GAME" "$OUT/calibration.jsonl" \
+  "$OUT/detections.jsonl" --model-id "${ROBOFLOW_MODEL_ID:-futbol-players/6}"
+```
+
+The `.env` file supplies `ROBOFLOW_API_KEY` and optionally
+`ROBOFLOW_MODEL_ID`. It is ignored by Git. Add `--player-class LABEL` for each
+class label to keep, such as `--player-class player --player-class goalkeeper`.
+If no output path is given, detections go to `GAME/players/detections.jsonl`.
+
 ## Local player re-identification
 
 PRTreID reads the numbered PNGs and saved detections for one match. It runs on CPU and uses manually confirmed reference detections to find the same player again. The ReID step works offline after setup. The existing Roboflow detector still uses hosted inference to generate detections.

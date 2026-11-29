@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+from tempfile import NamedTemporaryFile
 from bisect import bisect_right
 from pathlib import Path
 
@@ -82,6 +83,39 @@ def detect_frames(frames_dir, calibration_path, output_path, infer, classes):
                 "frame": frame_index, "players": players,
                 "calibration_error_px": quality[frame_index],
             }, allow_nan=False), file=output)
+
+
+def detect_folder(frames_dir, output_path, infer, classes):
+    """Save raw image-space player position vectors for every numbered frame."""
+    frames = sorted(
+        (int(match[1]), path)
+        for path in frames_dir.glob("frame_*.png")
+        if (match := re.fullmatch(r"frame_([0-9]{8,})\.png", path.name))
+    )
+    if not frames:
+        raise ValueError(f"No extracted PNG frames in {frames_dir}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            records = []
+            for frame_index, path in frames:
+                image = cv2.imread(str(path))
+                if image is None:
+                    raise ValueError(f"Cannot read {path}")
+                boxes = infer(image)["predictions"]
+                players = [
+                    locate_player(box, None, None)
+                    for box in boxes if box["class"].casefold() in classes
+                ]
+                records.append({"frame": frame_index, "players": players})
+            json.dump({"frames": records}, stream, allow_nan=False)
+            stream.write("\n")
+            stream.close()
+            temporary.replace(output_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def main():

@@ -10,13 +10,17 @@ from pathlib import Path
 import cv2
 
 
-def extract_frames(video, output_root, team1, team2, match_date):
+def extract_frames(video, output_root, team1, team2, match_date, mode="full"):
     if not video.is_file():
         raise ValueError(f"Video file not found: {video}")
     if any(re.fullmatch(r"[A-Za-z]{3}", team) is None for team in (team1, team2)):
         raise ValueError("Team codes must each contain exactly three letters")
+    if mode not in ("full", "light"):
+        raise ValueError("Mode must be 'full' or 'light'")
     teams = [team1.upper(), team2.upper()]
     match_name = f"{teams[0]}_{teams[1]}_{match_date.isoformat()}"
+    if mode == "light":
+        match_name = f"light_{match_name}"
     output_dir = output_root / match_name
 
     capture = cv2.VideoCapture(str(video))
@@ -28,12 +32,20 @@ def extract_frames(video, output_root, team1, team2, match_date):
         output_dir.mkdir(parents=True)
         height, width = frame.shape[:2]
         fps = capture.get(cv2.CAP_PROP_FPS)
-        frame_index = 0
+        source_index = 0
+        saved_count = 0
+        last_sample = -1
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError("Video has no valid frame rate")
         while ok:
-            destination = output_dir / f"frame_{frame_index:08d}.png"
-            if not cv2.imwrite(str(destination), frame):
-                raise OSError(f"Could not write {destination}")
-            frame_index += 1
+            sample_index = round(source_index * 4 / fps)
+            if mode == "full" or sample_index > last_sample:
+                destination = output_dir / f"frame_{source_index:08d}.png"
+                if not cv2.imwrite(str(destination), frame):
+                    raise OSError(f"Could not write {destination}")
+                last_sample = sample_index
+                saved_count += 1
+            source_index += 1
             ok, frame = capture.read()
         metadata = {
             "teams": teams,
@@ -43,13 +55,16 @@ def extract_frames(video, output_root, team1, team2, match_date):
                 "width_px": width,
                 "height_px": height,
                 "fps": fps if math.isfinite(fps) and fps > 0 else None,
-                "frame_count": frame_index,
+                "frame_count": source_index,
+                "extracted_frame_count": saved_count,
+                "analysis_fps": 4 if mode == "light" else fps,
+                "extraction_mode": mode,
             },
         }
         with (output_dir / f"{match_name}.json").open("x", encoding="utf-8") as output:
             json.dump(metadata, output, indent=2)
             output.write("\n")
-        return frame_index, output_dir
+        return saved_count, output_dir
     finally:
         capture.release()
 
@@ -61,9 +76,12 @@ def main():
     parser.add_argument("--team1", required=True, help="First team's three-letter code")
     parser.add_argument("--team2", required=True, help="Second team's three-letter code")
     parser.add_argument("--date", required=True, type=date.fromisoformat, help="Match date (YYYY-MM-DD)")
+    parser.add_argument("--mode", choices=("full", "light"), default="full",
+                        help="light samples about 4 frames per second")
     args = parser.parse_args()
     try:
-        count, output_dir = extract_frames(args.video, args.output_root, args.team1, args.team2, args.date)
+        count, output_dir = extract_frames(args.video, args.output_root, args.team1, args.team2,
+                                           args.date, args.mode)
     except (ValueError, OSError, cv2.error) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(f"Saved {count} frames and match metadata to {output_dir}")

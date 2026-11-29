@@ -48,3 +48,6 @@ The script sends frames to Roboflow for inference and keeps detections labeled `
 - get the API keys for roboflow models (pitch calibration) (model for player detection, idk where it is from)
 - write pyproject.yaml, default.yaml, gitignore.py (API KEY)
 - use /floorplan plugin to see map of our project
+- add model that finds identity of teams and date automatically to configure the filename where the outputs get saved
+- update the readme
+
