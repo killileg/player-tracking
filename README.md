@@ -1,2 +1,105 @@
 # player-tracking
 Track a player's positioning on the pitch and produce a heat map
+
+## Local player re-identification
+
+PRTreID reads the numbered PNGs and saved detections for one match. It runs on CPU and uses manually confirmed reference detections to find the same player again. The ReID step works offline after setup. The existing Roboflow detector still uses hosted inference to generate detections.
+
+### Setup
+
+Use Python 3.13 and a C compiler (Apple Command Line Tools on macOS) to install the pinned upstream package in a separate environment. This leaves the detector and calibration environments independent.
+
+```sh
+python3.13 -m venv .venv/reid
+.venv/reid/bin/python -m pip install -r requirements-reid.txt
+.venv/reid/bin/python -m pip install --no-deps \
+  'prtreid @ git+https://github.com/VlSomers/prtreid.git@30617a75967e84d5d516959c4b84cbeea6f56493'
+curl -fL --retry 2 \
+  'https://zenodo.org/records/10653453/files/prtreid-soccernet-baseline.pth.tar?download=1' \
+  -o .venv/reid/prtreid-soccernet-baseline.pth.tar
+shasum -a 256 .venv/reid/prtreid-soccernet-baseline.pth.tar
+```
+
+The expected SHA-256 is `1304562c4c930a4a54bbf2d44e221eb911fe31408f6875c5058b2d6ed621cf3b`. The script verifies it before loading. The complete checkpoint includes HRNet weights, so a separate backbone download is unnecessary. If the checkpoint or model dependencies are unavailable, the match command reports that ReID is unavailable and the saved detections remain usable.
+
+The PRTreID source is by Mansourian, Somers, De Vleeschouwer and Kasaei and is distributed under the Hippocratic License 3.0 in the upstream repository. The SoccerNet baseline configuration and inference conventions are credited to SoccerNet Game State Reconstruction. The official checkpoint by Vladimir Somers and Amir M. Mansurian is available under CC BY 4.0. [PRTreID source and attribution](https://github.com/VlSomers/prtreid/tree/30617a75967e84d5d516959c4b84cbeea6f56493) · [Upstream code license](https://github.com/VlSomers/prtreid/blob/30617a75967e84d5d516959c4b84cbeea6f56493/LICENSE) · [SoccerNet integration](https://github.com/SoccerNet/sn-gamestate/blob/1c958345067218297d221e45e1a6405f975f83e0/sn_gamestate/reid/prtreid_api.py) · [Checkpoint and terms](https://zenodo.org/records/10653453)
+
+### Review and match
+
+Run `detect_players.py` on the extracted match folder. Its default output is `players/detections.jsonl` inside that folder. Regenerate earlier detection exports to include bounding boxes. Use a separate match folder per game and keep its original detection file, since review decisions identify detections by frame number and index.
+
+```sh
+GAME=output/BRA_GER_2014-07-08
+DETECTIONS="$GAME/players/detections.jsonl"
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" review 26
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" confirm 26 0 BRA 17
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" confirm 27 2 BRA 17
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" match \
+  --checkpoint .venv/reid/prtreid-soccernet-baseline.pth.tar \
+  --max-distance 0.55 --margin 0.02
+```
+
+The frame and detection indices above are examples. Review the frame and its listed bounding boxes before confirming. Confirm the same player on several clear views. Add `--name` to a confirmation to set a manual display name. Confirm an observation under a different ID to correct it, or run `reject FRAME INDEX` to keep it unknown. Rerun `match` after review to refresh the generated files. Automatic matches never enter the gallery.
+
+After matching, the game’s `players/` directory contains the match-wide `matches.jsonl`, the manual decisions in `review.json`, and one profile per enrolled player such as `BRA/17.json`. Profiles store the manually assigned identity, optional name, confirmed detection references, and up to five normalized reference embeddings and visibility vectors. Players with no confident match have a null identity. The match step keeps the source positions and bounding boxes in its output.
+
+Use `match --stills` with unrelated images from one match. Supply numbered PNGs, corresponding detection records and the same team metadata format. When a detection already has a `team`, it restricts eligible profiles. If future detection records provide a `shot_id`, `track_id`, and pitch position, recent observations within that shot can constrain matching. The current detector supplies pitch positions when available. ReID runs with missing pitch coordinates.
+
+### Small real-image evaluation
+
+```sh
+.venv/reid/bin/python -m tests.evaluate_prtreid .venv/reid/prtreid-soccernet-baseline.pth.tar
+```
+
+On macOS arm64 with PyTorch 2.8, CPU extraction took 1.70–1.89 seconds for 30 crops (16–18 crops/s). Model initialization took 40.39 seconds on the first project-environment run and 4.21 seconds in a separate, already-used test environment. PyTorch reported CUDA and MPS unavailable. The evaluation manually labeled six players across five Brazil–Germany World Cup 2014 stills from one shot, including teammates in identical kits. Two frames seeded the gallery, one tuned the thresholds, and two tested them. On the two test frames, the matcher returned **5 correct IDs, 1 wrong ID, and 6 unknowns**. Three unknowns were enrolled players and three were deliberately unenrolled. Same-player distances (0.332–0.574) overlapped with different-teammate distances (0.429–0.905).
+
+The thresholds in the example are from that small evaluation and distance is a normalized embedding distance. Retune on labeled frames from the target footage before relying on automatic IDs. The test covers one continuous shot. Cross-cut, re-entry and whole-match accuracy remain unmeasured.
+
+## Review a trajectory and generate a heatmap
+
+Use a short, constant-frame-rate clip first. Extract its frames, then run the existing
+calibration, detection, and ReID steps on that same clip. The heatmap requires
+`calibration_error_px` in the detection and ReID exports. Regenerate older
+calibration exports and detections before matching. Keep the original detections
+and their review file together, since indices refer to that detection run.
+
+Watch the source and mark its live camera shots in a JSON file. Each pair is a
+zero-based frame range with an inclusive start and exclusive end. Split ranges
+at every cut, even when both shots are live. Leave replays, transitions, and
+unverified footage outside these ranges. For example, `[[0, 80], [80, 143],
+[171, 240]]` marks a cut at frame 80 and omits frames 143 through 170.
+
+```sh
+python -m src.player_heatmap "$GAME" output/player-preview preview BRA/17 \
+  --live-shots live-shots.json --end-frame 240
+```
+
+Open `output/player-preview/preview.mp4` and pause or scrub to compare the
+indexed boxes with the top-down dot. Use the displayed source frame and
+detection index with the existing `review`, `confirm`, and `reject` commands.
+Generate a fresh preview in a new folder after making corrections. The preview
+applies current manual decisions immediately. Rerun `match` first when you
+want the updated reference gallery to affect automatic assignments. Check that
+the pitch orientation is consistent between shots. Use `[start, end, 180]` for
+a shot whose projection needs both pitch axes reversed. Exclude shots with
+ambiguous orientation or unreliable calibration. The default maximum PnLCalib
+reprojection error is 5 pixels and can be set using `--max-calibration-error-px`.
+
+After reviewing the preview, generate the plot with the same preview folder.
+Matplotlib is required, as in the calibration environment described in
+[PLAN.md](PLAN.md).
+
+```sh
+python -m src.player_heatmap "$GAME" output/player-preview heatmap \
+  --start-s 2 --end-s 8
+```
+
+Times are source video seconds. Omit the time bounds to use the whole preview
+range. `positions.json` stores accepted frame timestamps, pitch coordinates,
+identity status, appearance distance, and calibration error. The heatmap bins
+elapsed seconds into 5 m pitch cells. It credits an interval to the first
+observation only when the next frame also has a usable observation in the same
+shot and the motion is plausible. Missing detections, frozen frames, replays, and
+cuts break accumulation. A single observation contributes zero seconds. The
+legend shows observed seconds per cell, and the title reports the requested
+range and usable observed duration.
