@@ -35,6 +35,16 @@ class PlayerHeatmapTest(unittest.TestCase):
         self.assertEqual([point for point, _ in weighted], [[10, 20], [50, 20]])
         self.assertAlmostEqual(sum(seconds for _, seconds in weighted), 0.1)
 
+    def test_light_dwell_counts_adjacent_samples_and_skips_missing_samples(self):
+        positions = [
+            {"frame": frame, "timestamp_s": frame / 8, "shot": 0,
+             "track_id": 1, "pitch_xy_m": [frame, 20]}
+            for frame in (0, 2, 3, 6, 10)
+        ]
+        self.assertEqual(list(dwell(positions, 8, 0, 2, analysis_fps=4)), [
+            ([0, 20], 0.25), ([2, 20], 0.125), ([3, 20], 0.375),
+        ])
+
     def test_preview_filters_frames_and_uses_current_manual_assignments(self):
         with TemporaryDirectory() as directory:
             game = Path(directory)

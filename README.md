@@ -12,8 +12,8 @@ paths that contain spaces.
 ### `video_to_frames.py`
 
 Configure the video path, output root, team codes, date, and extraction mode on
-this command. Team codes must be three letters. The default mode is `full`, which
-saves every frame. `light` samples about 4 fps and adds `light_` to the generated
+this command. Team codes must be three letters. The default mode is `light`, which
+samples about 4 fps and adds `light_` to the generated
 match-folder name. Frame filenames retain source-video frame numbers.
 
 ```sh
@@ -25,7 +25,7 @@ OUT="outputs/game"
 ```
 
 The example creates `$OUT/light_BAR_INT_2026-11-29`. Replace the team codes and
-date for your game. Use `--mode full` or omit `--mode` to extract every frame.
+date for your game. Use `--mode full` to extract every frame.
 
 ### `calibration.py`
 
@@ -39,7 +39,7 @@ used by `video_to_frames.py`.
   --weights-kp "/path/to/SV_kp" --weights-line "/path/to/SV_lines"
 ```
 
-Optional calibration settings are `--grid-step` in metres (default `2`) and
+Optional calibration settings are `--grid-step` in metres (default `1`) and
 `--device` (default `cpu`).
 
 ### `detect_players.py`
@@ -47,7 +47,7 @@ Optional calibration settings are `--grid-step` in metres (default `2`) and
 Configure this command's frame-folder argument, calibration JSONL, output path,
 model ID, and player-class labels. The frame folder is the exact directory
 created by the extraction command, including `light_` when using light mode.
-The model ID defaults to `futbol-players/6` unless `ROBOFLOW_MODEL_ID` is set.
+The model ID defaults to `football-player-detection_v3/1` unless `ROBOFLOW_MODEL_ID` is set.
 
 ```sh
 set -a
@@ -56,13 +56,98 @@ set +a
 
 GAME="$OUT/light_BAR_INT_2026-11-29"
 .venv/bin/python src/detect_players.py "$GAME" "$OUT/calibration.jsonl" \
-  "$OUT/detections.jsonl" --model-id "${ROBOFLOW_MODEL_ID:-futbol-players/6}"
+  "$OUT/detections.jsonl" --model-id "${ROBOFLOW_MODEL_ID:-football-player-detection_v3/1}"
 ```
 
 The `.env` file supplies `ROBOFLOW_API_KEY` and optionally
-`ROBOFLOW_MODEL_ID`. It is ignored by Git. Add `--player-class LABEL` for each
-class label to keep, such as `--player-class player --player-class goalkeeper`.
+`ROBOFLOW_MODEL_ID`. It is ignored by Git. By default, detections labeled `player` or `goalkeeper` are kept.
+Repeat `--player-class LABEL` to choose a different set of labels.
 If no output path is given, detections go to `GAME/players/detections.jsonl`.
+
+## Track one uninterrupted clip
+
+Use the original, constant-frame-rate clip. The commands below start with light
+extraction at about 4 fps. Each sampled PNG retains its source frame number.
+Reuse an existing extraction when it came from the same video and sampling mode.
+Otherwise choose a new output root.
+
+```sh
+VIDEO="/path/to/20-second-clip.mp4"
+OUT="outputs/my-clip"
+GAME="$OUT/light_BAR_INT_2026-11-29"
+DETECTIONS="$OUT/detections-light.json"
+CHECKPOINT=".venv/reid/prtreid-soccernet-baseline.pth.tar"
+
+.venv/bin/python src/video_to_frames.py "$VIDEO" "$OUT" \
+  --team1 BAR --team2 INT --date 2026-11-29 --mode light
+```
+
+Point `DETECTIONS` at a saved folder-detector JSON or calibrated JSONL for this
+exact extraction and skip hosted detection. New folder JSON records the source
+video SHA-256 and extraction mode. For older exports, verify the origin and spot
+check the boxes against the review video. Matching frame numbers alone can also
+occur in unrelated clips.
+
+If there are no saved detections for the extraction, run the folder detector.
+Set the hosted API key through the environment, for example by loading a local
+`.env` with `set -a; source .env; set +a`. The command takes the frame folder and
+output JSON path. `--model-id` overrides `ROBOFLOW_MODEL_ID` (fallback
+`football-player-detection_v3/1`). Repeat `--player-class` to override the default `player` and `goalkeeper` labels.
+
+```sh
+.venv/bin/python src/detect_folder.py "$GAME" "$DETECTIONS" \
+  --model-id "${ROBOFLOW_MODEL_ID:-football-player-detection_v3/1}"
+```
+
+After the PRTreID setup below, run tracking locally:
+
+```sh
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" track \
+  --video "$VIDEO" --checkpoint "$CHECKPOINT" --max-distance 0.55 --margin 0.05 \
+  --max-calibration-error-px 5
+```
+
+`--max-distance` caps the normalized appearance distance. `--margin` is the
+minimum gap to the closest competing assignment in the combined appearance and
+image-motion cost. Recovery after a missed sample uses stricter motion and
+appearance gates. Automatic links are attempted within one second of the last
+accepted observation. A player returning later can receive a new ID. The first
+usable crop seeds each automatic identity. Subsequent automatic matches update
+motion only. Manual confirmations supply trusted appearance references.
+
+`$GAME/players/` contains:
+
+- `trajectories.json` groups observations by ID and lists unresolved and rejected
+  observations separately. Each position is a detected box and foot point.
+  Timestamps equal source frame number divided by source video FPS. Missing
+  observations leave gaps. Pitch positions are optional and require an in-bounds
+  calibrated point with reprojection error at or below
+  `--max-calibration-error-px` (default 5). Camera movement affects pixel
+  trajectories, so pixel displacement alone cannot measure physical movement.
+- `review.mp4` shows the source frame number, detection indices, player IDs,
+  and short trails across consecutive accepted samples. Unresolved and rejected
+  boxes are orange and carry their status as a label. In light mode the video
+  holds each annotated sample until the next source frame that was analyzed.
+- `matches.jsonl` contains the indexed per-frame tracking results used by the
+  existing review command. Keep the original detection file for corrections.
+
+Pause the review video to find the source frame and detection index. The numbers
+below are examples. Use `CLIP` with an anonymous ID to confirm or correct a
+detection. Use `reject` to keep a detection unresolved by the tracker. Each
+correction is saved in `$GAME/players/review.json`. Rerun the same `track`
+command to regenerate the exports and review video.
+
+```sh
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" review 26
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" confirm 26 0 CLIP player_001
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" reject 26 2
+```
+
+Inspect crossings, pans and reappearances in the review video before relying on
+the IDs. Light mode provides roughly one observation every quarter second. Fast
+motions and short overlaps can fall between samples. For full extraction use
+`--mode full` and the folder without the `light_` prefix. Use detections from
+that extraction and a separate output JSON path.
 
 ## Local player re-identification
 
@@ -160,9 +245,10 @@ python -m src.player_heatmap "$GAME" output/player-preview heatmap \
 Times are source video seconds. Omit the time bounds to use the whole preview
 range. `positions.json` stores accepted frame timestamps, pitch coordinates,
 identity status, appearance distance, and calibration error. The heatmap bins
-elapsed seconds into 5 m pitch cells. It credits an interval to the first
-observation only when the next frame also has a usable observation in the same
+elapsed seconds into 1 × 1 m pitch cells. It credits an interval to the first
+observation only when the next scheduled sample also has a usable observation in the same
 shot and the motion is plausible. Missing detections, frozen frames, replays, and
 cuts break accumulation. A single observation contributes zero seconds. The
-legend shows observed seconds per cell, and the title reports the requested
-range and usable observed duration.
+legend shows observed seconds per cell. Occupied cells use the yellow-to-red
+`autumn_r` palette over a green pitch. The title reports the requested range and
+usable observed duration.

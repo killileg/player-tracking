@@ -51,7 +51,7 @@ def main():
     parser.add_argument("--pnlcalib", required=True, type=Path, help="PnLCalib checkout")
     parser.add_argument("--weights-kp", required=True, type=Path)
     parser.add_argument("--weights-line", required=True, type=Path)
-    parser.add_argument("--grid-step", type=float, default=2, help="Grid cell size in metres (default: 2)")
+    parser.add_argument("--grid-step", type=float, default=1, help="Grid cell size in metres (default: 1)")
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
     if not np.isfinite(args.grid_step) or args.grid_step <= 0:

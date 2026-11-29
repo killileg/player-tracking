@@ -4,10 +4,117 @@ from argparse import Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import cv2
 import numpy as np
 
 from src.prtreid_features import appearance_distance
-from src.reidentify_players import assign_identities, compatible, correct
+from src.reidentify_players import (
+    assign_identities, compatible, correct, detection_records, observation, track_clip, track_frame,
+)
+
+
+class ClipTrackingTest(unittest.TestCase):
+    def setUp(self):
+        self.tracks = {}
+        self.sample = self.offset = 0
+
+    def step(self, frame, *detections, manual=None):
+        record = {"frame": frame, "players": [
+            {"bbox_xywh": [x, 40, 12, 40], "foot_px": [x, 60], "confidence": 0.9}
+            for x, _ in detections
+        ]}
+        features = {index: (np.array([embedding]), np.array([True]))
+                    for index, (_, embedding) in enumerate(detections)}
+        track_frame(record, self.sample, self.offset, features, manual or {}, self.tracks, {}, 24, 0.55, 0.05)
+        self.sample += 1
+        self.offset += len(detections)
+        return [player["identity"] for player in record["players"]], record
+
+    def test_motion_keeps_identities_when_similar_players_cross(self):
+        same_kit = [1, 0]
+        self.assertEqual(self.step(0, (20, same_kit), (80, same_kit))[0], ["player_001", "player_002"])
+        self.assertEqual(self.step(6, (65, same_kit), (35, same_kit))[0], ["player_002", "player_001"])
+        self.assertEqual(self.step(12, (51, same_kit), (49, same_kit))[0], [None, None])
+        # At the overlap the mutual margin blocks both matches. Motion predicts the exit sides.
+        self.assertEqual(self.step(18, (65, same_kit), (35, same_kit))[0], ["player_001", "player_002"])
+
+    def test_appearance_distinguishes_crossing_tracks_and_anchors_stay_fixed(self):
+        left, right = [1, 0], [0, 1]
+        self.step(0, (30, left), (60, right))
+        self.assertEqual(self.step(6, (45, right), (45, left))[0], ["player_002", "player_001"])
+        anchor = self.tracks["player_001"].anchor
+        self.step(12, (60, [0.98, 0.2]), (30, right))
+        self.assertIs(self.tracks["player_001"].anchor, anchor)
+
+    def test_duplicate_assignment_is_blocked_and_manual_rejection_wins(self):
+        appearance = [1, 0]
+        self.assertEqual(self.step(0, (30, appearance), (31, appearance))[0], ["player_001", None])
+        ids, record = self.step(6, (30, appearance), (31, appearance),
+                                manual={0: None, 1: "player_001"})
+        self.assertEqual(ids, [None, "player_001"])
+        self.assertEqual([p["identity_status"] for p in record["players"]], ["rejected", "confirmed"])
+
+    def test_disappearance_leaves_a_gap_and_reconnects_with_strong_evidence(self):
+        appearance = [1, 0]
+        self.step(0, (30, appearance))
+        self.assertEqual(self.step(6)[0], [])
+        ids, record = self.step(12, (34, appearance))
+        self.assertEqual(ids, ["player_001"])
+        point = observation(record, 0, 24, 5, (100, 100))
+        self.assertEqual((point["source_frame"], point["timestamp_s"]), (12, 0.5))
+        self.assertNotIn("pitch_xy_m", point)
+
+    def test_ambiguous_reentry_stays_unresolved(self):
+        appearance = [1, 0]
+        self.step(0, (30, appearance), (60, appearance))
+        self.step(6)
+        self.assertEqual(self.step(12, (45, appearance))[0], [None])
+
+    def test_reads_folder_json_and_legacy_jsonl(self):
+        records = [{"frame": 0, "players": []}, {"frame": 6, "players": [{}]}]
+        with TemporaryDirectory() as directory:
+            folder = Path(directory) / "detections.json"
+            legacy = folder.with_suffix(".jsonl")
+            header = {"video_sha256": "digest"}
+            folder.write_text(json.dumps({"metadata": header, "frames": records}))
+            legacy.write_text("\n".join(json.dumps(row) for row in [header, *records]))
+            for path in (folder, legacy):
+                metadata = {}
+                self.assertEqual(list(detection_records(path, metadata)), records)
+                self.assertEqual(metadata, header)
+
+    def test_exports_only_observed_positions_and_writes_review_video(self):
+        class Extract:
+            device = "test"
+
+            def __call__(self, crops):
+                return [(np.array([[1, 0]]), np.array([True])) for _ in crops]
+
+        with TemporaryDirectory() as directory:
+            game = Path(directory)
+            players_dir = game / "players"
+            players_dir.mkdir()
+            detections = game / "detections.json"
+            player = {"bbox_xywh": [30, 40, 12, 40], "foot_px": [30, 60], "confidence": 0.9}
+            records = [{"frame": frame, "players": [dict(player)] if frame != 6 else []} for frame in (0, 6, 12)]
+            detections.write_text(json.dumps({"frames": records}))
+            for record in records:
+                cv2.imwrite(str(game / f"frame_{record['frame']:08d}.png"), np.zeros((96, 96, 3), dtype=np.uint8))
+            video = {"fps": 24, "width_px": 96, "height_px": 96, "frame_count": 18}
+            args = Namespace(max_distance=0.55, margin=0.05, max_calibration_error_px=5)
+            review = {"assignments": {}, "detections_sha256": "test"}
+            track_clip(game, detections, players_dir, review, Extract(), args, video, (records, {}, "test"))
+            result = json.loads((players_dir / "trajectories.json").read_text())
+            observations = result["players"]["player_001"]
+            self.assertEqual([p["timestamp_s"] for p in observations], [0, 0.5])
+            self.assertEqual([r["frame"] for r in detection_records(players_dir / "matches.jsonl")], [0, 6, 12])
+            self.assertNotIn("identity", next(detection_records(detections))["players"][0])
+            capture = cv2.VideoCapture(str(players_dir / "review.mp4"))
+            try:
+                self.assertTrue(capture.read()[0])
+                self.assertEqual(capture.get(cv2.CAP_PROP_FRAME_COUNT), 18)
+            finally:
+                capture.release()
 
 
 class ReidentificationTest(unittest.TestCase):

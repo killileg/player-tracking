@@ -63,11 +63,16 @@ def plausible_step(left, right):
     return math.dist(left["pitch_xy_m"], right["pitch_xy_m"]) <= 0.75 + 12 * elapsed
 
 
-def dwell(positions, fps, start_s, end_s):
+def dwell(positions, fps, start_s, end_s, analysis_fps=None):
+    sample_rate = fps if analysis_fps is None else min(analysis_fps, fps)
+    # Ties in the extraction rounding can add a source frame even at an integral ratio.
+    max_interval = (1 if sample_rate == fps else math.floor(fps / sample_rate) + 1) / fps
     for left, right in zip(positions, positions[1:]):
         elapsed = right["timestamp_s"] - left["timestamp_s"]
-        if (right["frame"] != left["frame"] + 1 or right["shot"] != left["shot"]
-                or not 0 < elapsed <= 1.01 / fps):
+        left_sample = round(left["frame"] * sample_rate / fps)
+        right_sample = round(right["frame"] * sample_rate / fps)
+        if (right_sample != left_sample + 1 or right["shot"] != left["shot"]
+                or not 0 < elapsed <= 1.01 * max_interval):
             continue
         left_track, right_track = left["track_id"], right["track_id"]
         if left_track is not None and right_track is not None and left_track != right_track:
@@ -124,6 +129,7 @@ def preview(game, output, identity, shots_path, first, end, max_error):
     fps, frame_count = video["fps"], video["frame_count"]
     if fps is None or not math.isfinite(fps) or fps <= 0:
         raise ValueError("A constant frame rate is required")
+    sample_rate = min(video["analysis_fps"], fps) if video.get("extraction_mode") == "light" else fps
     end = frame_count if end is None else end
     if not 0 <= first < end <= frame_count or not 0 < max_error < math.inf:
         raise ValueError("Invalid preview frame range or calibration error limit")
@@ -183,6 +189,7 @@ def preview(game, output, identity, shots_path, first, end, max_error):
             records = unique_frames()
             pending = next(records, (None, None))
             shot_index = 0
+            last_canvas = None
             previous_path = game / f"frame_{first - 1:08d}.png"
             previous_image = cv2.imread(str(previous_path)) if previous_path.is_file() else None
             for frame in range(first, end):
@@ -192,6 +199,11 @@ def preview(game, output, identity, shots_path, first, end, max_error):
                 while shot_index < len(shots) and frame >= shots[shot_index][1]:
                     shot_index += 1
                 live = shot_index < len(shots) and frame >= shots[shot_index][0]
+                if frame > first and round(frame * sample_rate / fps) == round((frame - 1) * sample_rate / fps):
+                    if any(frame in shot[:2] for shot in shots):
+                        last_canvas = render_frame(None, None, None, pitch, frame, fps, identity, (width, height))
+                    writer.write(last_canvas)
+                    continue
                 path = game / f"frame_{frame:08d}.png"
                 image = cv2.imread(str(path)) if path.is_file() else None
                 if image is not None and list(image.shape[1::-1]) != image_size:
@@ -213,13 +225,14 @@ def preview(game, output, identity, shots_path, first, end, max_error):
                         position = None
                     else:
                         positions.append(position)
-                writer.write(render_frame(image, record, position, pitch, frame, fps, identity, (width, height)))
+                last_canvas = render_frame(image, record, position, pitch, frame, fps, identity, (width, height))
+                writer.write(last_canvas)
         finally:
             writer.release()
     if digest(review_path) != review_hash or digest(matches) != matches_hash:
         raise ValueError("Matches or corrections changed during preview generation. Generate a fresh preview.")
     write_json(output / "positions.json", {
-        "identity": identity, "fps": fps, "first_frame": first, "end_frame": end,
+        "identity": identity, "fps": fps, "analysis_fps": sample_rate, "first_frame": first, "end_frame": end,
         "review_sha256": review_hash, "matches_sha256": matches_hash,
         "reid": {"max_distance": reid["max_distance"], "margin": reid["margin"]},
         "max_calibration_error_px": max_error, "live_shots": shots, "positions": positions,
@@ -239,14 +252,16 @@ def heatmap(game, output, start_s, end_s):
     end_s = preview_end if end_s is None else end_s
     if not preview_start <= start_s < end_s <= preview_end:
         raise ValueError("Select a nonempty time range within the reviewed preview")
-    weighted = list(dwell(data["positions"], fps, start_s, end_s))
+    weighted = list(dwell(data["positions"], fps, start_s, end_s, data.get("analysis_fps")))
     points = np.asarray([point for point, _ in weighted]).reshape(-1, 2)
-    x, y = grid_edges(PITCH_LENGTH, 5), grid_edges(PITCH_WIDTH, 5)
+    x, y = grid_edges(PITCH_LENGTH, 1), grid_edges(PITCH_WIDTH, 1)
     weights = [seconds for _, seconds in weighted]
     cells, _, _ = np.histogram2d(*points.T, bins=(x, y), weights=weights)
     figure = Figure(figsize=(10, 6), layout="constrained")
     axes = figure.subplots()
-    image = axes.pcolormesh(x, y, cells.T, cmap="magma", vmin=0, vmax=cells.max() or 1)
+    axes.set_facecolor("#28633b")
+    occupied = np.ma.masked_equal(cells.T, 0)
+    image = axes.pcolormesh(x, y, occupied, cmap="autumn_r", vmin=0, vmax=cells.max() or 1)
     figure.colorbar(image, ax=axes, label="Observed seconds per cell")
     for line in pitch_lines():
         axes.plot(*zip(*line), color="white", linewidth=0.8)

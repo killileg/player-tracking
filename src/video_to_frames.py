@@ -1,6 +1,7 @@
-"""Save each decoded video frame as a numbered PNG."""
+"""Save sampled or full video frames as numbered PNGs."""
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -10,7 +11,12 @@ from pathlib import Path
 import cv2
 
 
-def extract_frames(video, output_root, team1, team2, match_date, mode="full"):
+def file_sha256(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def extract_frames(video, output_root, team1, team2, match_date, mode="light"):
     if not video.is_file():
         raise ValueError(f"Video file not found: {video}")
     if any(re.fullmatch(r"[A-Za-z]{3}", team) is None for team in (team1, team2)):
@@ -52,6 +58,7 @@ def extract_frames(video, output_root, team1, team2, match_date, mode="full"):
             "date": match_date.isoformat(),
             "video": {
                 "filename": video.name,
+                "sha256": file_sha256(video),
                 "width_px": width,
                 "height_px": height,
                 "fps": fps if math.isfinite(fps) and fps > 0 else None,
@@ -76,8 +83,8 @@ def main():
     parser.add_argument("--team1", required=True, help="First team's three-letter code")
     parser.add_argument("--team2", required=True, help="Second team's three-letter code")
     parser.add_argument("--date", required=True, type=date.fromisoformat, help="Match date (YYYY-MM-DD)")
-    parser.add_argument("--mode", choices=("full", "light"), default="full",
-                        help="light samples about 4 frames per second")
+    parser.add_argument("--mode", choices=("full", "light"), default="light",
+                        help="light samples about 4 fps (default), full saves every frame")
     args = parser.parse_args()
     try:
         count, output_dir = extract_frames(args.video, args.output_root, args.team1, args.team2,

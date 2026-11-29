@@ -14,7 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("frames", type=Path, help="Folder containing extracted frame_*.png files")
     parser.add_argument("output", type=Path, help="Output JSON path")
-    parser.add_argument("--model-id", default=os.environ.get("ROBOFLOW_MODEL_ID", "futbol-players/6"))
+    parser.add_argument("--model-id", default=os.environ.get("ROBOFLOW_MODEL_ID", "football-player-detection_v3/1"))
     parser.add_argument("--player-class", action="append", help="Detection class to include, repeatable")
     args = parser.parse_args()
     api_key = os.environ.get("ROBOFLOW_API_KEY")
@@ -24,14 +24,14 @@ def main():
     client = InferenceHTTPClient(
         api_url="https://serverless.roboflow.com", api_key=api_key
     ).configure(InferenceConfiguration(api_key_transport="header"))
-    classes = {label.casefold() for label in (args.player_class or ["player"])}
+    classes = {label.casefold() for label in (args.player_class or ["player", "goalkeeper"])}
     try:
         detect_folder(
             args.frames, args.output,
             lambda image: client.infer(image, model_id=args.model_id), classes,
         )
-    except HTTPClientError as error:
-        parser.exit(1, f"Roboflow inference failed: {error}\n")
+    except HTTPClientError:
+        parser.exit(1, "Roboflow inference failed. Check the model ID, API key, and connection.\n")
     except (ValueError, OSError, KeyError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(f"Saved frame detections to {args.output}")

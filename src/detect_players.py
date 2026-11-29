@@ -95,6 +95,13 @@ def detect_folder(frames_dir, output_path, infer, classes):
     if not frames:
         raise ValueError(f"No extracted PNG frames in {frames_dir}")
 
+    match_path = frames_dir / f"{frames_dir.name}.json"
+    metadata = {}
+    if match_path.is_file():
+        video = json.loads(match_path.read_text(encoding="utf-8")).get("video", {})
+        if "sha256" in video:
+            metadata = {"video_sha256": video["sha256"], "extraction_mode": video["extraction_mode"]}
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_path.parent, delete=False) as stream:
         temporary = Path(stream.name)
@@ -110,7 +117,10 @@ def detect_folder(frames_dir, output_path, infer, classes):
                     for box in boxes if box["class"].casefold() in classes
                 ]
                 records.append({"frame": frame_index, "players": players})
-            json.dump({"frames": records}, stream, allow_nan=False)
+            document = {"frames": records}
+            if metadata:
+                document["metadata"] = metadata
+            json.dump(document, stream, allow_nan=False)
             stream.write("\n")
             stream.close()
             temporary.replace(output_path)
@@ -123,9 +133,9 @@ def main():
     parser.add_argument("frames", type=Path, help="Match folder containing the extracted PNGs")
     parser.add_argument("calibration", type=Path, help="Calibration JSONL for the same video")
     parser.add_argument("output", nargs="?", type=Path, help="New JSONL file (default: FRAMES/players/detections.jsonl)")
-    parser.add_argument("--model-id", default=os.environ.get("ROBOFLOW_MODEL_ID", "futbol-players/6"),
-                        help="Roboflow model ID (default: ROBOFLOW_MODEL_ID or futbol-players/6)")
-    parser.add_argument("--player-class", action="append", help="Player label to keep, repeatable (default: player)")
+    parser.add_argument("--model-id", default=os.environ.get("ROBOFLOW_MODEL_ID", "football-player-detection_v3/1"),
+                        help="Roboflow model ID (default: ROBOFLOW_MODEL_ID or football-player-detection_v3/1)")
+    parser.add_argument("--player-class", action="append", help="Player label to keep, repeatable (default: player and goalkeeper)")
     args = parser.parse_args()
     api_key = os.environ.get("ROBOFLOW_API_KEY")
     if not api_key:
@@ -137,7 +147,7 @@ def main():
     client = InferenceHTTPClient(api_url="https://serverless.roboflow.com", api_key=api_key).configure(
         InferenceConfiguration(api_key_transport="header")
     )
-    classes = {label.casefold() for label in (args.player_class or ["player"])}
+    classes = {label.casefold() for label in (args.player_class or ["player", "goalkeeper"])}
     output = args.output or args.frames / "players" / "detections.jsonl"
     try:
         if args.output is None and args.frames.is_dir():
