@@ -89,17 +89,20 @@ def main():
     parser.add_argument("frames", type=Path, help="Match folder containing the extracted PNGs")
     parser.add_argument("calibration", type=Path, help="Calibration JSONL for the same video")
     parser.add_argument("output", nargs="?", type=Path, help="New JSONL file (default: FRAMES/players/detections.jsonl)")
-    parser.add_argument("--model-id", required=True, help="Trained Roboflow model ID, including version")
+    parser.add_argument("--model-id", default=os.environ.get("ROBOFLOW_MODEL_ID", "futbol-players/6"),
+                        help="Roboflow model ID (default: ROBOFLOW_MODEL_ID or futbol-players/6)")
     parser.add_argument("--player-class", action="append", help="Player label to keep, repeatable (default: player)")
     args = parser.parse_args()
     api_key = os.environ.get("ROBOFLOW_API_KEY")
     if not api_key:
         parser.error("Set ROBOFLOW_API_KEY before running hosted inference")
 
-    from inference_sdk import InferenceHTTPClient
+    from inference_sdk import InferenceConfiguration, InferenceHTTPClient
     from inference_sdk.http.errors import HTTPClientError
 
-    client = InferenceHTTPClient(api_url="https://serverless.roboflow.com", api_key=api_key)
+    client = InferenceHTTPClient(api_url="https://serverless.roboflow.com", api_key=api_key).configure(
+        InferenceConfiguration(api_key_transport="header")
+    )
     classes = {label.casefold() for label in (args.player_class or ["player"])}
     output = args.output or args.frames / "players" / "detections.jsonl"
     try:
