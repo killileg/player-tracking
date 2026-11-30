@@ -7,6 +7,7 @@ import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from itertools import chain, pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -17,11 +18,15 @@ import numpy as np
 if __package__:
     from .camera_motion import background, estimate_motion
     from .calibration import PITCH_LENGTH, PITCH_WIDTH
+    from .json_io import write_json
+    from .roster import find_player, load_roster, roster_lock
     from .prtreid_features import PRTReID, appearance_distance
     from .video_to_frames import file_sha256
 else:
     from camera_motion import background, estimate_motion
     from calibration import PITCH_LENGTH, PITCH_WIDTH
+    from json_io import write_json
+    from roster import find_player, load_roster, roster_lock
     from prtreid_features import PRTReID, appearance_distance
     from video_to_frames import file_sha256
 
@@ -101,20 +106,7 @@ def detection_records(path, metadata=None):
             yield json.loads(line)
 
 
-def write_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            json.dump(data, stream, indent=2, allow_nan=False)
-            stream.write("\n")
-            stream.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
-def correct(game, detections, review, args):
+def correct(game, detections, review, args, *, roster=None):
     record = next((record for record in detection_records(detections) if record["frame"] == args.frame), None)
     if record is None or not 0 <= args.index < len(record["players"]):
         raise ValueError("That detection does not exist")
@@ -123,6 +115,11 @@ def correct(game, detections, review, args):
     if args.command == "reject":
         assignments[key] = None
         return None
+    roster_player = None
+    if getattr(args, "roster", False):
+        if roster is None or args.team not in game["teams"]:
+            raise ValueError("A roster confirmation needs a roster and a clip team")
+        roster_player = find_player(roster, args.team, args.player)
     if args.team == "CLIP" and re.fullmatch(r"player_[0-9]+", args.player):
         identity = args.player
     elif args.team in game["teams"] and re.fullmatch(r"[A-Za-z0-9_-]+", args.player):
@@ -134,6 +131,8 @@ def correct(game, detections, review, args):
         raise ValueError(f"{identity} is already confirmed on another detection in that frame")
     assignments[key] = identity
     profile = review["players"].setdefault(identity, {"team": args.team, "player_id": args.player, "name": None})
+    if roster_player is not None:
+        profile["roster_player_id"] = roster_player["player_id"]
     if args.name is not None:
         profile["name"] = args.name
     return identity
@@ -170,8 +169,27 @@ def build_gallery(game, detections, review, extract):
     return gallery
 
 
+def reviewed_roster_labels(game, review):
+    profiles = {identity: profile for identity, profile in review.get("players", {}).items()
+                if "roster_player_id" in profile}
+    if not profiles:
+        return {}
+    roster = load_roster(game / "roster.json")
+    labels = {}
+    for identity, profile in profiles.items():
+        player = find_player(roster, profile["team"], profile["roster_player_id"])
+        if player["review_status"] == "reviewed":
+            full_name = " ".join(p for p in (player["first_name"], player["last_name"]) if p)
+            name = player["nickname"] or (full_name if player["first_name"] and player["last_name"]
+                                          else player["display_name"] or full_name)
+            labels[identity] = {"roster_player_id": player["player_id"], "roster_name": name,
+                                "jersey_number": player["jersey_number"]}
+    return labels
+
+
 def match(game, detections, players_dir, review, extract, max_distance, margin, fps):
     gallery = build_gallery(game, detections, review, extract)
+    labels = reviewed_roster_labels(game, review)
     if not gallery:
         print("No usable confirmed reference crops. Review and confirm players to enable automatic matching.")
     history = {}
@@ -211,6 +229,7 @@ def match(game, detections, players_dir, review, extract, max_distance, margin, 
                         "unknown" if identity is None else "confirmed" if index in manual else "matched"
                     )
                     player["appearance_distance"] = scores.get(index, {}).get(identity)
+                    player.update(labels.get(identity, {}))
                     if identity is not None:
                         history[identity] = (frame, shot, player)
                 print(json.dumps(record, allow_nan=False), file=output)
@@ -242,6 +261,9 @@ class Track:
     state: str = "tentative"
     uncertain: bool = False
     compensated: bool = False
+    last_feature: object = None
+    pitch_position: object = None
+    recent_matches: int = 0
 
 
 def box_overlap(left, right):
@@ -255,7 +277,8 @@ def box_overlap(left, right):
 
 
 def track_frame(record, sample, offset, features, manual, tracks, gallery, fps, max_distance, margin,
-                *, motion=None, start_confidence=.55, continue_confidence=.30, confirm_hits=3, max_gap=1.75):
+                *, motion=None, start_confidence=.55, continue_confidence=.30, confirm_hits=3, max_gap=1.75,
+                max_calibration_error_px=5):
     frame, players = record["frame"], record["players"]
     confirmed = [identity for identity in manual.values() if identity is not None]
     if len(confirmed) != len(set(confirmed)):
@@ -295,6 +318,14 @@ def track_frame(record, sample, offset, features, manual, tracks, gallery, fps, 
         eligible.append(index)
         occupied.append(box)
 
+    error = record.get("calibration_error_px")
+    pitch = {}
+    if error is not None and 0 <= error <= max_calibration_error_px:
+        for index, player in enumerate(players):
+            point = player.get("pitch_xy_m")
+            if point is not None and 0 <= point[0] <= PITCH_LENGTH and 0 <= point[1] <= PITCH_WIDTH:
+                pitch[index] = point
+
     candidates, details = defaultdict(dict), {}
     blocked = set()
     for index in eligible:
@@ -320,16 +351,32 @@ def track_frame(record, sample, offset, features, manual, tracks, gallery, fps, 
             distance = min((appearance_distance(features[index], ref) for ref in references),
                            default=math.inf)
             threshold = max_distance * (.72 if track.uncertain else .8 if missed else 1)
+            # A brief change of pose can agree with the last crop while falling outside
+            # the gallery cutoff. Keep this route local in time and space to limit drift.
+            recent_distance = None
             if distance > threshold:
-                continue
-            score = .6 * distance + .4 * (displacement + .25 * (1 - overlap))
+                if (track.state == "tentative" or missed or track.uncertain or not track.compensated
+                        or elapsed > .35 or track.last_feature is None or track.recent_matches >= 2
+                        or displacement > .25 or overlap < .5 or distance > 1.2 * max_distance):
+                    continue
+                if index in pitch and track.pitch_position is not None:
+                    if math.dist(pitch[index], track.pitch_position) > .75 + 12 * elapsed:
+                        continue
+                recent_distance = appearance_distance(features[index], track.last_feature)
+                if recent_distance > max_distance:
+                    continue
+            used_distance = distance if recent_distance is None else recent_distance
+            score = .6 * used_distance + .4 * (displacement + .25 * (1 - overlap))
             candidates[index][identity] = score
             details[index, identity] = {
-                "appearance_distance": distance, "motion_distance_box_heights": displacement,
+                "appearance_distance": used_distance, "motion_distance_box_heights": displacement,
                 "predicted_iou": overlap, "association_cost": score,
                 "camera_compensated": track.compensated and not track.uncertain,
                 "motion_uncertain": track.uncertain, "recovered": missed,
             }
+            if recent_distance is not None:
+                details[index, identity].update(association_reference="previous_frame",
+                                                gallery_appearance_distance=distance)
 
     assigned = assign_identities(candidates, manual, math.inf, margin)
     # Reserve manual IDs across the clip so an automatic seed cannot take one.
@@ -372,12 +419,16 @@ def track_frame(record, sample, offset, features, manual, tracks, gallery, fps, 
                     and player["confidence"] >= start_confidence and len(candidates[index]) == 1
                     and sum(identity in row for row in candidates.values()) == 1
                     and not evidence["motion_uncertain"] and not evidence["recovered"]
+                    and "association_reference" not in evidence
                     and evidence["appearance_distance"] <= .65 * max_distance
                     and evidence["motion_distance_box_heights"] <= .35):
                 track.references.append(feature)
                 if len(track.references) > 5:
                     del track.references[1]
             track.frame, track.sample, track.box = frame, sample, box
+        track.last_feature = feature
+        track.pitch_position = pitch.get(index)
+        track.recent_matches = track.recent_matches + 1 if player.get("association_reference") else 0
         track.uncertain = track.compensated = False
         if index in manual:
             track.state = "active"
@@ -405,6 +456,8 @@ def observation(record, index, fps, max_calibration_error, image_size):
             "bbox_xywh", "foot_px", "identity_status", "appearance_distance",
             "motion_distance_box_heights", "predicted_iou", "association_cost", "candidate_identity",
             "camera_compensated", "motion_uncertain", "recovered", "filter_reason",
+            "roster_name", "roster_player_id", "jersey_number",
+            "association_reference", "gallery_appearance_distance",
         ) if key in player},
         "player_id": player["identity"], "detection_index": index,
         "detection_confidence": player["confidence"],
@@ -422,10 +475,19 @@ def observation(record, index, fps, max_calibration_error, image_size):
     return result
 
 
+@lru_cache(maxsize=1)
+def roster_font():
+    from matplotlib import get_data_path
+    from PIL import ImageFont
+
+    return ImageFont.truetype(str(Path(get_data_path()) / "fonts/ttf/DejaVuSans.ttf"), 14)
+
+
 def draw_review(image, record, trails):
     cv2.putText(image, f"Source frame {record['frame']}", (10, 24),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
     current = {}
+    roster_labels = []
     for index, player in enumerate(record["players"]):
         identity = player["identity"]
         x, y, w, h = player["bbox_xywh"]
@@ -440,10 +502,32 @@ def draw_review(image, record, trails):
             for start, end in pairwise(trail):
                 cv2.line(image, start, end, color, 2)
         cv2.rectangle(image, (left, top), (round(x + w / 2), round(y + h / 2)), color, 2)
-        cv2.putText(image, label, (max(0, left), max(16, top - 4)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3)
-        cv2.putText(image, label, (max(0, left), max(16, top - 4)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+        if "jersey_number" in player:
+            team = identity.split("/", 1)[0]
+            name = player["roster_name"] or ""
+            source = player.get("roster_identity_source")
+            tag = {"manual": "manual", "directly_observed": "read", "propagated": "linked"}.get(source)
+            text = f'{team} #{player["jersey_number"]} {name} | box {index}'
+            if tag:
+                text += f" | {tag}"
+            label_color = {"manual": (115, 255, 115), "directly_observed": (255, 235, 110),
+                           "propagated": (115, 220, 255)}.get(source, color[::-1])
+            roster_labels.append((max(0, left), max(0, top - 18), text, label_color))
+        else:
+            cv2.putText(image, label, (max(0, left), max(16, top - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3)
+            cv2.putText(image, label, (max(0, left), max(16, top - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+    if roster_labels:
+        from PIL import Image, ImageDraw
+
+        canvas = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(canvas)
+        font = roster_font()
+        for x, y, text, color in roster_labels:
+            x = max(0, min(x, image.shape[1] - int(draw.textlength(text, font=font)) - 2))
+            draw.text((x, y), text, font=font, fill=color, stroke_width=2, stroke_fill="black")
+        image[:] = cv2.cvtColor(np.asarray(canvas), cv2.COLOR_RGB2BGR)
     return current
 
 
@@ -502,6 +586,7 @@ def track_clip(game, detections, players_dir, review, extract, args, video, prep
     projections = read_motion_calibration(getattr(args, "calibration", None), size,
                                           args.max_calibration_error_px)
     gallery = build_gallery(game, detections, review, extract)
+    labels = reviewed_roster_labels(game, review)
     for identity in review["assignments"].values():
         if identity is not None:
             gallery.setdefault(identity, [])
@@ -542,7 +627,8 @@ def track_clip(game, detections, players_dir, review, extract, args, video, prep
         manual = {i: review["assignments"][key] for i in range(len(record["players"]))
                   if (key := f"{frame}:{i}") in review["assignments"]}
         track_frame(record, sample, offset, features, manual, tracks, gallery, fps,
-                    args.max_distance, args.margin, motion=motion, **params)
+                    args.max_distance, args.margin, motion=motion,
+                    max_calibration_error_px=args.max_calibration_error_px, **params)
         offset += len(record["players"])
 
     with NamedTemporaryFile(dir=players_dir, suffix=".mp4", delete=False) as handle:
@@ -559,7 +645,8 @@ def track_clip(game, detections, players_dir, review, extract, args, video, prep
                 raise ValueError(f"Cannot read {path} at the expected video size")
             if record["camera_motion"]["status"] == "cut":
                 trails.clear()
-            for index in range(len(record["players"])):
+            for index, player in enumerate(record["players"]):
+                player.update(labels.get(player["identity"], {}))
                 position = observation(record, index, fps, args.max_calibration_error_px, size)
                 if (identity := position["player_id"]) is None:
                     unresolved.append(position)
@@ -615,6 +702,7 @@ def main():
     confirmation.add_argument("team", type=str.upper, help="Team code, or CLIP for anonymous player IDs")
     confirmation.add_argument("player", help="Match-local player ID")
     confirmation.add_argument("--name", help="Optional manually supplied name")
+    confirmation.add_argument("--roster", action="store_true", help="Use a stable player ID from the clip roster")
     rejection = commands.add_parser("reject", help="Mark a detection as unknown")
     rejection.add_argument("frame", type=int)
     rejection.add_argument("index", type=int)
@@ -672,15 +760,26 @@ def main():
                             **{key: last_run[key] for key in (
                                 "identity_status", "appearance_distance", "association_cost", "candidate_identity",
                                 "camera_compensated", "motion_uncertain", "recovered", "filter_reason",
+                                "roster_name", "roster_player_id", "jersey_number",
+                                "association_reference", "gallery_appearance_distance",
                             ) if key in last_run},
                         }))
                     return
             raise ValueError("Frame not found in detections")
         if args.command in ("confirm", "reject"):
-            identity = correct(game, args.detections, review, args)
+            if getattr(args, "roster", False):
+                path = args.game / "roster.json"
+                with roster_lock(path):
+                    roster = load_roster(path)
+                    identity = correct(game, args.detections, review, args, roster=roster)
+                    find_player(roster, args.team, args.player)["tracking_links"] = [identity]
+                    write_json(review_path, review)
+                    write_json(path, roster)
+            else:
+                identity = correct(game, args.detections, review, args)
+                write_json(review_path, review)
             for team in game["teams"]:
                 (players_dir / team).mkdir(parents=True, exist_ok=True)
-            write_json(review_path, review)
             print(f"Saved {args.frame}:{args.index} as {identity or 'unknown'}")
             return
         if not (0 < args.max_distance <= 2 and 0 < args.margin <= 2):

@@ -120,7 +120,14 @@ detected official can still receive an ID.
 `--max-distance` limits normalized appearance distance. `--margin` requires a
 clear winner in appearance and motion. After a missed sample the tracker uses
 tighter gates and can reconnect for up to `--max-gap` seconds. Clear matches can
-update a bounded appearance gallery. Manual confirmations take priority, and
+update a bounded appearance gallery. An established track can also use its
+previous accepted crop for up to two adjacent samples when the gallery misses
+its usual cutoff, camera motion is reliable, and the boxes overlap closely.
+When both pitch positions are reliable, they must also be physically plausible.
+These matches still compete under the same ambiguity margin and never update
+the long-term gallery. Exports mark them `association_reference: previous_frame`
+and include the separate `gallery_appearance_distance`.
+Manual confirmations take priority, and
 manual rejections are excluded from association.
 
 Camera compensation estimates how the background moved between sampled images.
@@ -326,3 +333,165 @@ cuts break accumulation. A single observation contributes zero seconds. The
 legend shows observed seconds per cell. Occupied cells use the yellow-to-red
 `autumn_r` palette over a green pitch. The title reports the requested range and
 usable observed duration.
+
+## Clip rosters from lineup images
+
+Frame extraction initializes `roster.json` in the match folder after the first
+frame is saved. The roster can also be created for an existing clip or
+pre-filled before extraction. Set `GAME` to the exact folder extraction will
+use, including the `light_` prefix for the default mode.
+
+```sh
+GAME=outputs/example/light_BAR_INT_2026-11-29
+.venv/reid/bin/python -m src.roster "$GAME" init BAR INT
+```
+
+Generate a draft for one team. The importer runs Apple Vision locally on macOS
+through Swift and requires the Xcode Command Line Tools. The supported layout
+has an English `SUBSTITUTES` list above `HEAD COACH` on the left and shirt numbers
+centered above starter names on the pitch at right. The shirt-number retry is
+designed for yellow digits. There is no hosted OCR account or API fee.
+
+```sh
+.venv/reid/bin/python -m src.lineup_import data/test_clips/barca_lineup.png "$GAME" BAR \
+  --team-name "FC Barcelona" --draft outputs/barcelona-roster-draft.json
+```
+
+Open the draft JSON and compare each number and display name against the image.
+Check `unresolved` for ambiguous OCR or missing pairs. For an unresolved player,
+add a record only after checking the image. You can copy another player record
+as a template and give the new entry its own unique, non-numeric `player_id`.
+Leave unknown name fields as `null` and preserve abbreviations in
+`display_name`. Merge the reviewed draft explicitly, then use the same commands
+for the second team.
+
+```sh
+.venv/reid/bin/python -m src.roster "$GAME" merge outputs/barcelona-roster-draft.json
+.venv/reid/bin/python -m src.lineup_import data/test_clips/inter_lineup.png "$GAME" INT \
+  --team-name "Inter" --draft outputs/inter-roster-draft.json
+.venv/reid/bin/python -m src.roster "$GAME" merge outputs/inter-roster-draft.json
+.venv/reid/bin/python -m src.roster "$GAME" validate
+```
+
+Reimporting preserves existing players and reviewed fields. Jersey uniqueness
+is checked within each team. Use `review` to complete or correct an existing
+entry atomically. Use the actual `player_id` from the roster and keep that ID
+when the jersey number or name needs changing.
+
+```sh
+PLAYER_ID="<player_id from roster.json>"
+.venv/reid/bin/python -m src.roster "$GAME" review BAR "$PLAYER_ID" \
+  --first-name Frenkie --last-name "de Jong"
+```
+
+To link a track observation, pause the review video and verify the source
+frame and box number. Use the existing confirmation command with `--roster`
+and the roster player ID. The example uses frame 83 and box 0 as placeholders.
+
+```sh
+DETECTIONS=outputs/example/detections.jsonl
+RESULTS="$GAME/players"
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" \
+  --players-dir "$RESULTS" confirm 83 0 BAR "$PLAYER_ID" --roster
+```
+
+The command validates the roster entry and stores an explicit confirmation.
+Rerun the same tracking command to show the reviewed name and jersey number
+on the selected observation and on subsequent matches to that identity. The
+lineup provides no mapping from shirt positions or box order to detections.
+Historical anonymous IDs and manual confirmations still work.
+
+## Identify tracks from a reviewed roster
+
+This is an offline pass over a finished tracking run. Use the same extracted
+frames and original detections. Add and review both lineups in the match's
+`roster.json` before using automatic jersey anchors. The example uses the
+existing 8 fps Barcelona–Inter clip.
+
+```sh
+RUN=outputs/football-player-detection_v3-1/barca_inter_20s
+GAME="$RUN/light_BAR_INT_2026-11-29"
+TRACKS="$RUN/tracking-previous-frame/matches.jsonl"
+ROSTER="$GAME/roster.json"
+KITS="$RUN/kit-examples.json"
+EVIDENCE="$RUN/jersey-evidence-reviewed.json"
+REVIEW="$RUN/identity-review"
+RESULT="$RUN/roster-identification-final"
+```
+
+Open the boxed review and choose several clear, non-overlapping torso examples
+for each kit. In `kit-examples.json`, specify the exact source frame, box
+index, role and team. Use separate examples for goalkeeper kits and
+`"team": null` for officials. The groups are assigned by these explicit
+examples. Several saturated and neutral color bins describe striped kits.
+A close score between groups, poor color agreement, too few independent kit
+observations or unreliable ownership leaves the team uncertain.
+
+```json
+{"examples": [
+  {"frame": 20, "index": 2, "role": "player", "team": "INT"},
+  {"frame": 64, "index": 9, "role": "player", "team": "BAR"},
+  {"frame": 40, "index": 18, "role": "referee", "team": null}
+]}
+```
+
+Extract the evidence once, using a fresh destination if the cache exists.
+Apple Vision runs locally via the Swift toolchain. Each track gets at most one
+OCR crop per six analyzed samples. The attempt uses a central upper-torso
+region with size, blur, clipping and overlap checks. OCR alternatives and
+partial candidates remain in the cache. Automatic anchors need two strong
+readings from distinct crops and distinct source images, spaced apart in time,
+and agreement from the kit evidence. The absence of a readable number leaves
+that observation eligible for propagation.
+
+```sh
+.venv/reid/bin/python -m src.jersey_evidence "$GAME" "$TRACKS" "$ROSTER" "$KITS" "$EVIDENCE"
+```
+
+To add a manual anchor, work in a separate review directory and use a roster
+`player_id` after inspecting the shirt and detection ownership. Copy the
+previous review there on the first run to retain its decisions.
+
+```sh
+mkdir -p "$REVIEW"
+cp -n "$RUN/tracking-previous-frame/review.json" "$REVIEW/review.json"
+PLAYER_ID="<Inter number 2 player_id from roster.json>"
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$RUN/detections.jsonl" \
+  --players-dir "$REVIEW" review 128
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$RUN/detections.jsonl" \
+  --players-dir "$REVIEW" confirm 128 12 INT "$PLAYER_ID" --roster
+# To exclude a wrong or mixed box, use reject FRAME BOX with the same command prefix.
+```
+
+Run identification using the cached evidence. Use a new result directory
+after corrections. `--checkpoint` enables strict PRTReID checks for joining
+compatible separate track segments across up to half a second.
+
+```sh
+.venv/reid/bin/python -m src.identify_roster "$GAME" "$TRACKS" "$ROSTER" "$EVIDENCE" "$RESULT" \
+  --review "$REVIEW/review.json" --checkpoint .venv/reid/prtreid-soccernet-baseline.pth.tar
+.venv/reid/bin/python -m tests.evaluate_roster_identity "$RESULT/identities.json"
+```
+
+Neighboring-frame similarity in the tracker already means the previous
+accepted crop fallback. It requires a close camera-compensated box, a
+compatible gallery score, plausible calibrated motion when available, and
+the usual mutual ambiguity margin. Propagation reuses accepted associations
+and their diagnostics instead of scoring a second version of that similarity.
+It stops at cuts, doubtful links and conflicting evidence. Across separate
+track segments it checks actual endpoint crops with PRTReID and requires
+agreement in team, camera-compensated motion and both directions of the
+matching margin. It records source frame and box references in
+`identities.json` and uses `manual`, `read` and `linked` tags in the video.
+
+In the reviewed 20-second example, Vision produced one number hypothesis in
+486 sampled crops, insufficient for an automatic anchor. Three manually
+verified boxes supported 238 propagated observations. On 16 held-out
+observations of the two anchored players, eight were correct and eight
+unresolved, with no wrong assignments or switches observed in that sample.
+Kit checks on the 21 held-out observations yielded 13 correct and eight
+unknown, with no incorrect calls. A supplemental 30-second clip check
+classified four yellow Inter goalkeeper crops and left one green Barcelona
+goalkeeper crop unknown when the detector called it `player`. Both ambiguous
+overlapping crops in the holdout were rejected for OCR. Most jersey crops in
+this broadcast are too small or blurred for reliable generic text OCR.

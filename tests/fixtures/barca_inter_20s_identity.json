@@ -1,0 +1,26 @@
+{
+  "notes": "Visually checked in the 8 fps source images. These rows exclude the manual identity anchors and kit reference observations. Blank jersey values indicate an unreadable number or an observation unsuitable for reading.",
+  "observations": [
+    {"key":"22:4","team":"INT","role":"player","jersey":2,"readable":true},
+    {"key":"30:4","team":"INT","role":"player","jersey":2,"readable":true},
+    {"key":"129:13","team":"INT","role":"player","jersey":2,"readable":true},
+    {"key":"150:6","team":"INT","role":"player","jersey":2,"readable":true},
+    {"key":"192:4","team":"INT","role":"player","jersey":2,"readable":false},
+    {"key":"56:5","team":"BAR","role":"player","jersey":5,"readable":false},
+    {"key":"76:16","team":"BAR","role":"player","jersey":5,"readable":true},
+    {"key":"96:5","team":"BAR","role":"player","jersey":5,"readable":true},
+    {"key":"140:7","team":"BAR","role":"player","jersey":5,"readable":false},
+    {"key":"141:15","team":"BAR","role":"player","jersey":5,"readable":false},
+    {"key":"155:9","team":"BAR","role":"player","jersey":5,"readable":true},
+    {"key":"166:3","team":"BAR","role":"player","jersey":5,"readable":true},
+    {"key":"168:9","team":"BAR","role":"player","jersey":5,"readable":true},
+    {"key":"172:1","team":"BAR","role":"player","jersey":5,"readable":false},
+    {"key":"178:0","team":"BAR","role":"player","jersey":5,"readable":true},
+    {"key":"180:5","team":"BAR","role":"player","jersey":5,"readable":true},
+    {"key":"40:16","team":"INT","role":"player","jersey":null,"readable":false,"exclude_identity":"INT/2"},
+    {"key":"44:2","team":"INT","role":"player","jersey":null,"readable":false,"exclude_identity":"INT/2"},
+    {"key":"80:20","team":null,"role":"referee","jersey":null,"readable":false},
+    {"key":"140:17","team":null,"role":"unknown","jersey":null,"readable":false,"overlap":true},
+    {"key":"180:18","team":null,"role":"unknown","jersey":null,"readable":false,"overlap":true}
+  ]
+}

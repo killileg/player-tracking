@@ -49,4 +49,5 @@ The script sends frames to Roboflow for inference and keeps detections labeled `
 - use /floorplan plugin to see map of our project
 - add model that finds identity of teams and date automatically to configure the filename where the outputs get saved
 - update the readme
-
+- add lineup of teams with player name + number + picture (if possible)   (perhaps add descriptive of player features can help)
+-have model that recognizes numbers over all frames then call our jerse ocr to indetify the player

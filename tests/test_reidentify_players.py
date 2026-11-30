@@ -48,6 +48,25 @@ class ClipTrackingTest(unittest.TestCase):
         self.step(12, (60, [0.98, 0.2]), (30, right))
         self.assertIs(self.tracks["player_001"].references[0], anchor)
 
+    def test_previous_crop_bridges_two_adjacent_matches_without_teaching_gallery(self):
+        motion = {"status": "reliable", "matrix": [[1, 0, 0], [0, 1, 0]]}
+        self.step(0, (30, [1, 0]))
+        self.step(6, (30, [1, .4]), motion=motion)
+        for frame in (12, 18):
+            ids, row = self.step(frame, (30, [1, .6]), motion=motion)
+            self.assertEqual(ids, ["player_001"])
+            self.assertEqual(row["players"][0]["association_reference"], "previous_frame")
+            self.assertAlmostEqual(row["players"][0]["gallery_appearance_distance"], .6)
+        self.assertEqual(len(self.tracks["player_001"].references), 1)
+        self.assertEqual(self.step(24, (30, [1, .6]), motion=motion)[0], [None])
+
+    def test_previous_crop_cannot_override_a_gap_or_large_motion(self):
+        motion = {"status": "reliable", "matrix": [[1, 0, 0], [0, 1, 0]]}
+        self.step(0, (30, [1, 0]))
+        self.step(6, (30, [1, .4]), motion=motion)
+        self.assertEqual(self.step(12, (48, [1, .6]), motion=motion)[0], [None])
+        self.assertEqual(self.step(18, (30, [1, .6]), motion=motion)[0], [None])
+
     def test_duplicate_assignment_is_blocked_and_manual_rejection_wins(self):
         appearance = [1, 0]
         self.assertEqual(self.step(0, (30, appearance), (31, appearance))[0], ["player_001", None])

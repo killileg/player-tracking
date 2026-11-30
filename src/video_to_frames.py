@@ -10,6 +10,11 @@ from pathlib import Path
 
 import cv2
 
+if __package__:
+    from .roster import initialize, load_roster
+else:
+    from roster import initialize, load_roster
+
 
 LIGHT_FPS = 8
 
@@ -27,18 +32,31 @@ def extract_frames(video, output_root, team1, team2, match_date, mode="light"):
     if mode not in ("full", "light"):
         raise ValueError("Mode must be 'full' or 'light'")
     teams = [team1.upper(), team2.upper()]
+    if teams[0] == teams[1]:
+        raise ValueError("A clip needs two distinct team codes")
     match_name = f"{teams[0]}_{teams[1]}_{match_date.isoformat()}"
     if mode == "light":
         match_name = f"light_{match_name}"
     output_dir = output_root / match_name
 
     capture = cv2.VideoCapture(str(video))
+    marker = None
     try:
         ok, frame = capture.read()
         if not ok:
             raise ValueError(f"Cannot read any frames from {video}")
 
-        output_dir.mkdir(parents=True)
+        roster_file = output_dir / "roster.json"
+        if output_dir.exists():
+            if any(path.name not in ("roster.json", ".roster.json.lock") for path in output_dir.iterdir()):
+                raise FileExistsError(f"Match folder already contains extraction data: {output_dir}")
+            if roster_file.exists() and set(load_roster(roster_file)["teams"]) != set(teams):
+                raise ValueError("Existing roster team codes do not match the clip")
+        else:
+            output_dir.mkdir(parents=True)
+        extracting = output_dir / ".extracting"
+        with extracting.open("x"):
+            marker = extracting
         height, width = frame.shape[:2]
         fps = capture.get(cv2.CAP_PROP_FPS)
         source_index = 0
@@ -53,6 +71,8 @@ def extract_frames(video, output_root, team1, team2, match_date, mode="light"):
                 if not cv2.imwrite(str(destination), frame):
                     raise OSError(f"Could not write {destination}")
                 last_sample = sample_index
+                if saved_count == 0:
+                    initialize(roster_file, teams)
                 saved_count += 1
             source_index += 1
             ok, frame = capture.read()
@@ -77,6 +97,8 @@ def extract_frames(video, output_root, team1, team2, match_date, mode="light"):
         return saved_count, output_dir
     finally:
         capture.release()
+        if marker is not None:
+            marker.unlink(missing_ok=True)
 
 
 def main():
