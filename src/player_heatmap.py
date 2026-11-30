@@ -30,6 +30,9 @@ def accepted_position(record, identity, assignments, image_size, max_error, reid
         if key in assignments:
             if assignments[key] == identity:
                 candidates.append((index, player, "confirmed", None))
+        elif (player.get("identity") == identity and player.get("identity_status") == "seeded"
+              and "confirm_hits" in reid):
+            candidates.append((index, player, "seeded", None))
         elif player.get("identity") == identity and player.get("identity_status") == "matched":
             distance = player.get("appearance_distance")
             if distance is not None and 0 <= distance <= reid["max_distance"] and reid["margin"] > 0:
@@ -124,7 +127,7 @@ def render_frame(image, record, position, pitch, frame, fps, identity, size):
     return canvas
 
 
-def preview(game, output, identity, shots_path, first, end, max_error):
+def preview(game, output, identity, shots_path, first, end, max_error, *, players_dir=None):
     video = json.loads((game / f"{game.name}.json").read_text())["video"]
     fps, frame_count = video["fps"], video["frame_count"]
     if fps is None or not math.isfinite(fps) or fps <= 0:
@@ -146,12 +149,15 @@ def preview(game, output, identity, shots_path, first, end, max_error):
             raise ValueError("Use sorted, non-overlapping [start, end] or [start, end, 180] live shots")
         last_end = shot[1]
 
-    matches = game / "players" / "matches.jsonl"
-    review_path = game / "players" / "review.json"
+    players_dir = players_dir or game / "players"
+    matches = players_dir / "matches.jsonl"
+    review_path = players_dir / "review.json"
     review_hash = digest(review_path)
     review = json.loads(review_path.read_text())
     if identity not in review["players"]:
-        raise ValueError(f"Unknown player {identity}. Enroll the player with reidentify_players.py confirm.")
+        trajectories = players_dir / "trajectories.json"
+        if not trajectories.is_file() or identity not in json.loads(trajectories.read_text())["players"]:
+            raise ValueError(f"Unknown player {identity}. Use an exported track ID or a manually enrolled player.")
     matches_hash = digest(matches)
     with matches.open(encoding="utf-8") as source:
         metadata = json.loads(source.readline())
@@ -217,7 +223,7 @@ def preview(game, output, identity, shots_path, first, end, max_error):
                     if len(shots[shot_index]) == 3:
                         x, y = position["pitch_xy_m"]
                         position["pitch_xy_m"] = [PITCH_LENGTH - x, PITCH_WIDTH - y]
-                    position.update(frame=frame, timestamp_s=frame / fps, shot=[shot_index, record.get("shot_id")])
+                    position.update(frame=frame, timestamp_s=frame / fps, shot=[shot_index, record.get("tracking_shot", record.get("shot_id"))])
                     previous = positions[-1] if positions else None
                     if (previous is not None and previous["shot"] == position["shot"]
                             and position["timestamp_s"] - previous["timestamp_s"] <= 0.25
@@ -239,12 +245,13 @@ def preview(game, output, identity, shots_path, first, end, max_error):
     })
 
 
-def heatmap(game, output, start_s, end_s):
+def heatmap(game, output, start_s, end_s, *, players_dir=None):
     from matplotlib.figure import Figure
 
     data = json.loads((output / "positions.json").read_text())
-    if (digest(game / "players" / "review.json") != data["review_sha256"]
-            or digest(game / "players" / "matches.jsonl") != data["matches_sha256"]):
+    players_dir = players_dir or game / "players"
+    if (digest(players_dir / "review.json") != data["review_sha256"]
+            or digest(players_dir / "matches.jsonl") != data["matches_sha256"]):
         raise ValueError("Matches or corrections changed. Generate and review a fresh preview first.")
     fps = data["fps"]
     preview_start, preview_end = data["first_frame"] / fps, data["end_frame"] / fps
@@ -276,9 +283,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("game", type=Path, help="Extracted constant-frame-rate match folder")
     parser.add_argument("output", type=Path, help="Preview folder")
+    parser.add_argument("--players-dir", type=Path, help="Alternate tracking results directory")
     commands = parser.add_subparsers(dest="command", required=True)
     review = commands.add_parser("preview", help="Save review video and timestamped positions")
-    review.add_argument("identity", help="Enrolled TEAM/PLAYER")
+    review.add_argument("identity", help="Exported track ID or enrolled TEAM/PLAYER")
     review.add_argument("--live-shots", required=True, type=Path, help="JSON with reviewed [start, end) frame ranges")
     review.add_argument("--first-frame", type=int, default=0)
     review.add_argument("--end-frame", type=int)
@@ -290,10 +298,10 @@ def main():
     try:
         if args.command == "preview":
             preview(args.game, args.output, args.identity, args.live_shots,
-                    args.first_frame, args.end_frame, args.max_calibration_error_px)
+                    args.first_frame, args.end_frame, args.max_calibration_error_px, players_dir=args.players_dir)
             print(f"Review {args.output / 'preview.mp4'} before generating the heatmap")
         else:
-            heatmap(args.game, args.output, args.start_s, args.end_s)
+            heatmap(args.game, args.output, args.start_s, args.end_s, players_dir=args.players_dir)
             print(f"Saved {args.output / 'heatmap.png'}")
     except (OSError, ValueError, KeyError, cv2.error) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")

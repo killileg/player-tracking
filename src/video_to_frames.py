@@ -11,6 +11,9 @@ from pathlib import Path
 import cv2
 
 
+LIGHT_FPS = 8
+
+
 def file_sha256(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
@@ -44,7 +47,7 @@ def extract_frames(video, output_root, team1, team2, match_date, mode="light"):
         if not math.isfinite(fps) or fps <= 0:
             raise ValueError("Video has no valid frame rate")
         while ok:
-            sample_index = round(source_index * 4 / fps)
+            sample_index = round(source_index * LIGHT_FPS / fps)
             if mode == "full" or sample_index > last_sample:
                 destination = output_dir / f"frame_{source_index:08d}.png"
                 if not cv2.imwrite(str(destination), frame):
@@ -64,7 +67,7 @@ def extract_frames(video, output_root, team1, team2, match_date, mode="light"):
                 "fps": fps if math.isfinite(fps) and fps > 0 else None,
                 "frame_count": source_index,
                 "extracted_frame_count": saved_count,
-                "analysis_fps": 4 if mode == "light" else fps,
+                "analysis_fps": min(LIGHT_FPS, fps) if mode == "light" else fps,
                 "extraction_mode": mode,
             },
         }
@@ -84,7 +87,7 @@ def main():
     parser.add_argument("--team2", required=True, help="Second team's three-letter code")
     parser.add_argument("--date", required=True, type=date.fromisoformat, help="Match date (YYYY-MM-DD)")
     parser.add_argument("--mode", choices=("full", "light"), default="light",
-                        help="light samples about 4 fps (default), full saves every frame")
+                        help=f"light samples about {LIGHT_FPS} fps (default), full saves every frame")
     args = parser.parse_args()
     try:
         count, output_dir = extract_frames(args.video, args.output_root, args.team1, args.team2,

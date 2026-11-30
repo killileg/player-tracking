@@ -18,14 +18,16 @@ class ClipTrackingTest(unittest.TestCase):
         self.tracks = {}
         self.sample = self.offset = 0
 
-    def step(self, frame, *detections, manual=None):
+    def step(self, frame, *detections, manual=None, **settings):
         record = {"frame": frame, "players": [
             {"bbox_xywh": [x, 40, 12, 40], "foot_px": [x, 60], "confidence": 0.9}
             for x, _ in detections
         ]}
         features = {index: (np.array([embedding]), np.array([True]))
                     for index, (_, embedding) in enumerate(detections)}
-        track_frame(record, self.sample, self.offset, features, manual or {}, self.tracks, {}, 24, 0.55, 0.05)
+        settings.setdefault("confirm_hits", 1)
+        track_frame(record, self.sample, self.offset, features, manual or {}, self.tracks, {},
+                    24, 0.55, 0.05, **settings)
         self.sample += 1
         self.offset += len(detections)
         return [player["identity"] for player in record["players"]], record
@@ -38,13 +40,13 @@ class ClipTrackingTest(unittest.TestCase):
         # At the overlap the mutual margin blocks both matches. Motion predicts the exit sides.
         self.assertEqual(self.step(18, (65, same_kit), (35, same_kit))[0], ["player_001", "player_002"])
 
-    def test_appearance_distinguishes_crossing_tracks_and_anchors_stay_fixed(self):
+    def test_appearance_distinguishes_crossing_tracks(self):
         left, right = [1, 0], [0, 1]
         self.step(0, (30, left), (60, right))
-        self.assertEqual(self.step(6, (45, right), (45, left))[0], ["player_002", "player_001"])
-        anchor = self.tracks["player_001"].anchor
+        self.assertEqual(self.step(6, (47, right), (43, left))[0], ["player_002", "player_001"])
+        anchor = self.tracks["player_001"].references[0]
         self.step(12, (60, [0.98, 0.2]), (30, right))
-        self.assertIs(self.tracks["player_001"].anchor, anchor)
+        self.assertIs(self.tracks["player_001"].references[0], anchor)
 
     def test_duplicate_assignment_is_blocked_and_manual_rejection_wins(self):
         appearance = [1, 0]
@@ -69,6 +71,65 @@ class ClipTrackingTest(unittest.TestCase):
         self.step(0, (30, appearance), (60, appearance))
         self.step(6)
         self.assertEqual(self.step(12, (45, appearance))[0], [None])
+
+    def test_singleton_stays_tentative_and_consistent_track_is_backfilled(self):
+        appearance = [1, 0]
+        _, first = self.step(0, (30, appearance), (80, appearance), confirm_hits=3)
+        self.assertTrue(all(p["identity_status"] == "tentative" for p in first["players"]))
+        self.step(6, (31, appearance), confirm_hits=3)
+        ids, _ = self.step(12, (32, appearance), confirm_hits=3)
+        self.assertEqual(ids, ["player_001"])
+        self.assertEqual([p["identity"] for p in first["players"]], ["player_001", None])
+
+    def test_stationary_players_keep_ids_under_pan_and_zoom(self):
+        appearance = [1, 0]
+        self.step(0, (20, appearance), (65, appearance))
+        motion = {"status": "reliable", "matrix": [[1.1, 0, 100], [0, 1.1, -4]]}
+        ids, row = self.step(6, (122, appearance), (171.5, appearance), motion=motion)
+        self.assertEqual(ids, ["player_001", "player_002"])
+        self.assertTrue(all(p["camera_compensated"] for p in row["players"]))
+        self.assertAlmostEqual(self.tracks["player_001"].velocity[0], 0)
+        self.assertEqual(row["players"][0]["bbox_xywh"][0], 122)
+
+    def test_failed_motion_is_flagged_and_cut_ends_track(self):
+        appearance = [1, 0]
+        self.step(0, (30, appearance))
+        ids, row = self.step(6, (31, appearance), motion={"status": "uncertain"})
+        self.assertEqual(ids, ["player_001"])
+        self.assertTrue(row["players"][0]["motion_uncertain"])
+        self.assertFalse(row["players"][0]["camera_compensated"])
+        ids, _ = self.step(12, (31, appearance), motion={"status": "cut"})
+        self.assertEqual(ids, ["player_003"])
+
+    def test_cautious_recovery_after_more_than_one_second(self):
+        appearance = [1, 0]
+        self.step(0, (30, appearance))
+        for frame in (6, 12, 18, 24):
+            self.step(frame)
+        ids, row = self.step(30, (33, appearance))
+        self.assertEqual(ids, ["player_001"])
+        self.assertTrue(row["players"][0]["recovered"])
+
+    def test_reference_gallery_only_learns_from_clear_observations(self):
+        appearance = [1, 0]
+        self.step(0, (30, appearance))
+        track = self.tracks["player_001"]
+        for frame in range(6, 43, 6):
+            self.step(frame, (30, appearance))
+        self.assertEqual(len(track.references), 5)
+        references = list(track.references)
+        self.step(48, (30, appearance), motion={"status": "uncertain"})
+        self.assertTrue(all(old is new for old, new in zip(references, track.references, strict=True)))
+
+    def test_distinct_confidence_thresholds(self):
+        appearance = [1, 0]
+        self.step(0, (30, appearance))
+        ids, row = self.step(6, (31, appearance), (80, appearance),
+                             start_confidence=.95, continue_confidence=.8)
+        self.assertEqual(ids, ["player_001", None])
+        ids, row = self.step(12, (31, appearance), continue_confidence=.95)
+        self.assertEqual(ids, [None])
+        self.assertEqual(row["players"][0]["filter_reason"], "low_confidence")
 
     def test_reads_folder_json_and_legacy_jsonl(self):
         records = [{"frame": 0, "players": []}, {"frame": 6, "players": [{}]}]
@@ -98,10 +159,11 @@ class ClipTrackingTest(unittest.TestCase):
             player = {"bbox_xywh": [30, 40, 12, 40], "foot_px": [30, 60], "confidence": 0.9}
             records = [{"frame": frame, "players": [dict(player)] if frame != 6 else []} for frame in (0, 6, 12)]
             detections.write_text(json.dumps({"frames": records}))
+            texture = np.random.default_rng(12).integers(0, 256, (96, 96, 3), dtype=np.uint8)
             for record in records:
-                cv2.imwrite(str(game / f"frame_{record['frame']:08d}.png"), np.zeros((96, 96, 3), dtype=np.uint8))
+                cv2.imwrite(str(game / f"frame_{record['frame']:08d}.png"), texture)
             video = {"fps": 24, "width_px": 96, "height_px": 96, "frame_count": 18}
-            args = Namespace(max_distance=0.55, margin=0.05, max_calibration_error_px=5)
+            args = Namespace(max_distance=0.55, margin=0.05, max_calibration_error_px=5, confirm_hits=1)
             review = {"assignments": {}, "detections_sha256": "test"}
             track_clip(game, detections, players_dir, review, Extract(), args, video, (records, {}, "test"))
             result = json.loads((players_dir / "trajectories.json").read_text())
@@ -109,6 +171,9 @@ class ClipTrackingTest(unittest.TestCase):
             self.assertEqual([p["timestamp_s"] for p in observations], [0, 0.5])
             self.assertEqual([r["frame"] for r in detection_records(players_dir / "matches.jsonl")], [0, 6, 12])
             self.assertNotIn("identity", next(detection_records(detections))["players"][0])
+            motion = json.loads((players_dir / "camera-motion.json").read_text())["frames"]
+            self.assertEqual([row["timestamp_s"] for row in motion], [0, .25, .5])
+            self.assertEqual([row["status"] for row in motion], ["initial", "reliable", "reliable"])
             capture = cv2.VideoCapture(str(players_dir / "review.mp4"))
             try:
                 self.assertTrue(capture.read()[0])

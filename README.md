@@ -13,7 +13,7 @@ paths that contain spaces.
 
 Configure the video path, output root, team codes, date, and extraction mode on
 this command. Team codes must be three letters. The default mode is `light`, which
-samples about 4 fps and adds `light_` to the generated
+samples about 8 fps and adds `light_` to the generated
 match-folder name. Frame filenames retain source-video frame numbers.
 
 ```sh
@@ -67,7 +67,7 @@ If no output path is given, detections go to `GAME/players/detections.jsonl`.
 ## Track one uninterrupted clip
 
 Use the original, constant-frame-rate clip. The commands below start with light
-extraction at about 4 fps. Each sampled PNG retains its source frame number.
+extraction at about 8 fps. Each sampled PNG retains its source frame number.
 Reuse an existing extraction when it came from the same video and sampling mode.
 Otherwise choose a new output root.
 
@@ -99,55 +99,125 @@ output JSON path. `--model-id` overrides `ROBOFLOW_MODEL_ID` (fallback
   --model-id "${ROBOFLOW_MODEL_ID:-football-player-detection_v3/1}"
 ```
 
-After the PRTreID setup below, run tracking locally:
+After the PRTreID setup below, run tracking locally. Use a separate results
+directory to compare runs. Omit `--players-dir` to use `$GAME/players`.
 
 ```sh
-.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" track \
-  --video "$VIDEO" --checkpoint "$CHECKPOINT" --max-distance 0.55 --margin 0.05 \
-  --max-calibration-error-px 5
+RESULTS="$OUT/tracking-revised"
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" \
+  --players-dir "$RESULTS" track --video "$VIDEO" --checkpoint "$CHECKPOINT" \
+  --start-confidence 0.55 --continue-confidence 0.30 --confirm-hits 3 \
+  --max-gap 1.75 --max-distance 0.55 --margin 0.05 --max-calibration-error-px 5
 ```
 
-`--max-distance` caps the normalized appearance distance. `--margin` is the
-minimum gap to the closest competing assignment in the combined appearance and
-image-motion cost. Recovery after a missed sample uses stricter motion and
-appearance gates. Automatic links are attempted within one second of the last
-accepted observation. A player returning later can receive a new ID. The first
-usable crop seeds each automatic identity. Subsequent automatic matches update
-motion only. Manual confirmations supply trusted appearance references.
+The listed values are defaults. The starting confidence is stricter than the
+continuation confidence. A new track needs three consecutive analyzed samples
+before it receives an ID. The published trajectory includes the supporting
+observations before confirmation. Overlapping duplicate boxes and low-confidence
+detections keep their original indexes in the raw results. A consistently
+detected official can still receive an ID.
 
-`$GAME/players/` contains:
+`--max-distance` limits normalized appearance distance. `--margin` requires a
+clear winner in appearance and motion. After a missed sample the tracker uses
+tighter gates and can reconnect for up to `--max-gap` seconds. Clear matches can
+update a bounded appearance gallery. Manual confirmations take priority, and
+manual rejections are excluded from association.
 
-- `trajectories.json` groups observations by ID and lists unresolved and rejected
-  observations separately. Each position is a detected box and foot point.
-  Timestamps equal source frame number divided by source video FPS. Missing
-  observations leave gaps. Pitch positions are optional and require an in-bounds
-  calibrated point with reprojection error at or below
-  `--max-calibration-error-px` (default 5). Camera movement affects pixel
-  trajectories, so pixel displacement alone cannot measure physical movement.
-- `review.mp4` shows the source frame number, detection indices, player IDs,
-  and short trails across consecutive accepted samples. Unresolved and rejected
-  boxes are orange and carry their status as a label. In light mode the video
-  holds each annotated sample until the next source frame that was analyzed.
-- `matches.jsonl` contains the indexed per-frame tracking results used by the
-  existing review command. Keep the original detection file for corrections.
+Camera compensation estimates how the background moved between sampled images.
+The tracker applies a validated pan, zoom and rotation fit to existing boxes
+before matching them. An uncertain fit permits only conservative adjacent
+matches. A suspected cut ends automatic tracks. Add
+`--calibration "$OUT/calibration.jsonl"` to seed difficult camera fits from
+an existing calibration for this exact clip. Background features must still
+support the result. Image-space tracking also works without calibration.
 
-Pause the review video to find the source frame and detection index. The numbers
-below are examples. Use `CLIP` with an anonymous ID to confirm or correct a
-detection. Use `reject` to keep a detection unresolved by the tracker. Each
-correction is saved in `$GAME/players/review.json`. Rerun the same `track`
-command to regenerate the exports and review video.
+Pitch calibration projects an observed foot point onto the pitch in metres.
+Camera compensation changes the association prediction but leaves exported
+boxes and foot points in their original image coordinates. Pitch positions
+require a valid in-bounds projection and a reprojection error at or below
+`--max-calibration-error-px` (default 5).
+
+The results directory contains:
+
+- `trajectories.json` groups timestamped observed boxes and foot points by ID.
+  The unresolved list includes tentative, filtered, rejected and ambiguous
+  observations. Missing samples stay gaps.
+- `matches.jsonl` preserves box order with per-frame identities and association
+  diagnostics. `camera-motion.json` contains per-frame status, fit support,
+  residual and any accepted matrix. Find `uncertain` and `cut` there to locate
+  frames to inspect in the review video.
+- `review.mp4` shows track IDs, box indexes, tentative and unresolved states,
+  and short trails. `review.json` stores manual corrections keyed by source
+  frame and original box index.
+
+Pause the video to find the frame and box index. Use the same detections file
+and results directory to review, confirm or reject a box. To reuse earlier
+corrections in a separate run, copy the prior `review.json` into the new results
+directory before tracking. The command checks the detection file hash.
+The frame and box numbers below are examples.
 
 ```sh
-.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" review 26
-.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" confirm 26 0 CLIP player_001
-.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" reject 26 2
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" \
+  --players-dir "$RESULTS" review 26
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" \
+  --players-dir "$RESULTS" confirm 26 0 CLIP player_001
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$DETECTIONS" \
+  --players-dir "$RESULTS" reject 26 2
 ```
 
-Inspect crossings, pans and reappearances in the review video before relying on
-the IDs. Light mode provides roughly one observation every quarter second. Fast
-motions and short overlaps can fall between samples. For full extraction use
-`--mode full` and the folder without the `light_` prefix. Use detections from
-that extraction and a separate output JSON path.
+Rerun the same `track` command to regenerate the exports. Inspect crossings,
+pans and reappearances before relying on automatic identities. Light mode
+samples approximately every eighth of a second. To analyze every frame, extract
+with `--mode full` and use detections from that extraction.
+
+### Reproduce the Barcelona–Inter comparison
+
+This comparison uses the saved 136-frame, 4 fps run of
+`football-player-detection_v3/1`. It keeps the original detector outputs,
+baseline tracking, and review files. The revised run makes no hosted calls.
+
+```sh
+RUN=outputs/football-player-detection_v3-1/barca_inter_30s
+GAME="$RUN/light_BAR_INT_2026-11-29"
+RESULTS="$RUN/tracking-revised"
+.venv/reid/bin/python src/reidentify_players.py "$GAME" "$RUN/detections.jsonl" \
+  --players-dir "$RESULTS" track --video "$RUN/analysis-4fps.mp4" \
+  --checkpoint .venv/reid/prtreid-soccernet-baseline.pth.tar \
+  --calibration "$RUN/calibration.jsonl"
+.venv/reid/bin/python -m tests.evaluate_tracking "$GAME/players" "$RESULTS" \
+  > "$RESULTS/evaluation.json"
+```
+
+| Measure | Baseline | Revised |
+| --- | ---: | ---: |
+| Track IDs over the clip | 323 | 105 |
+| Single-observation IDs | 190 | 0 |
+| Unresolved observations | 621 | 588 |
+| Median track span | 0 s | 1.50 s |
+| Mean track span | 0.91 s | 3.46 s |
+| Longest track span | 13.50 s | 20.75 s |
+| Labeled real-player observations with an ID | 36 / 58 | 40 / 58 |
+| Adjacent labeled observations linked by the same ID | 21 | 31 |
+| ID changes for the same labeled player, adjacent samples / after a gap | 4 / 2 | 0 / 0 |
+| Labeled non-player or duplicate boxes given an ID | 16 / 19 | 13 / 19 |
+
+A track span is the time from first to last observed position and can include
+gaps. The hand-labeled sample covers a midfield crossing, a fast pan and
+goalmouth overlap, including one visible player missed by the detector. The
+revised run improved the pan from 14 to 21 labeled assignments out of 24.
+The midfield crossing dropped from 5 to 3 assignments out of 16, and 5 real
+observations there remained tentative or were filtered. Officials can still
+hold IDs. An ID change for one player measures fragmentation, while an ID
+shared by two labeled players would be evidence of a wrong association. None
+were seen within these labeled windows. The sample leaves full-clip switch
+rates and other clips unmeasured.
+
+The fit passed its feature-quality checks on all 135 transitions, including
+three calibration-seeded fits during the pan. This is a fit diagnostic.
+Translation, zoom, stationary players under a moving camera, uncertain fits,
+and cut handling were also tested on synthetic inputs. The camera estimator
+assumes one dominant background motion, which may fail on fast zooms, little
+visible pitch detail, or cuts between visually similar views.
 
 ## Local player re-identification
 
@@ -232,6 +302,10 @@ the pitch orientation is consistent between shots. Use `[start, end, 180]` for
 a shot whose projection needs both pitch axes reversed. Exclude shots with
 ambiguous orientation or unreliable calibration. The default maximum PnLCalib
 reprojection error is 5 pixels and can be set using `--max-calibration-error-px`.
+
+For an alternate tracking run, pass `--players-dir "$RESULTS"` before both
+the `preview` and `heatmap` subcommands. You can preview an exported
+`player_###` track or a manually enrolled `TEAM/PLAYER` identity.
 
 After reviewing the preview, generate the plot with the same preview folder.
 Matplotlib is required, as in the calibration environment described in

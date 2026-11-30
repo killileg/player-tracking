@@ -6,18 +6,21 @@ import json
 import math
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain, pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import cv2
+import numpy as np
 
 if __package__:
+    from .camera_motion import background, estimate_motion
     from .calibration import PITCH_LENGTH, PITCH_WIDTH
     from .prtreid_features import PRTReID, appearance_distance
     from .video_to_frames import file_sha256
 else:
+    from camera_motion import background, estimate_motion
     from calibration import PITCH_LENGTH, PITCH_WIDTH
     from prtreid_features import PRTReID, appearance_distance
     from video_to_frames import file_sha256
@@ -233,8 +236,12 @@ class Track:
     frame: int
     sample: int
     box: list
-    velocity: tuple
-    anchor: object
+    velocity: tuple = (0., 0.)
+    references: list = field(default_factory=list)
+    pending: list = field(default_factory=list)
+    state: str = "tentative"
+    uncertain: bool = False
+    compensated: bool = False
 
 
 def box_overlap(left, right):
@@ -243,76 +250,152 @@ def box_overlap(left, right):
     width = max(0, min(x + w / 2, u + a / 2) - max(x - w / 2, u - a / 2))
     height = max(0, min(y + h / 2, v + b / 2) - max(y - h / 2, v - b / 2))
     intersection = width * height
-    return intersection / (w * h + a * b - intersection)
+    union = w * h + a * b - intersection
+    return intersection / union if union > 0 else 0.
 
 
-def track_frame(record, sample, offset, features, manual, tracks, gallery, fps, max_distance, margin):
+def track_frame(record, sample, offset, features, manual, tracks, gallery, fps, max_distance, margin,
+                *, motion=None, start_confidence=.55, continue_confidence=.30, confirm_hits=3, max_gap=1.75):
     frame, players = record["frame"], record["players"]
     confirmed = [identity for identity in manual.values() if identity is not None]
     if len(confirmed) != len(set(confirmed)):
         raise ValueError(f"Frame {frame} has duplicate manual confirmations for the same player")
-    candidates, details = defaultdict(dict), {}
-    blocked = set()
-    recent = {identity: track for identity, track in tracks.items() if 0 < (frame - track.frame) / fps <= 1}
-    for index, query in features.items():
-        if index in manual:
+
+    status = motion["status"] if motion is not None else "reliable"
+    matrix = motion.get("matrix") if motion is not None else None
+    for identity, track in list(tracks.items()):
+        if (status == "cut" or (frame - track.frame) / fps > max_gap
+                or (track.state == "tentative" and sample - track.sample > 1)):
+            del tracks[identity]
             continue
-        box = players[index]["bbox_xywh"]
-        for identity, track in recent.items():
-            elapsed = (frame - track.frame) / fps
+        if matrix is not None:
+            (a, b, tx), (c, d, ty) = matrix
             x, y, w, h = track.box
             vx, vy = track.velocity
-            predicted = [x + vx * elapsed, y + vy * elapsed, w, h]
+            scale = math.hypot(a, c)
+            track.box = [a*x + b*y + tx, c*x + d*y + ty, scale*w, scale*h]
+            track.velocity = (a*vx + b*vy, c*vx + d*vy)
+            track.compensated = True
+        elif status == "uncertain":
+            track.uncertain = True
+            track.velocity = (0., 0.)
+        if track.state != "tentative":
+            track.state = "lost"
+
+    eligible = []
+    suppressed = set()
+    occupied = [players[i]["bbox_xywh"] for i in manual if manual[i] is not None]
+    for index in sorted(features, key=lambda i: (-players[i]["confidence"], i)):
+        if index in manual or players[index]["confidence"] < continue_confidence:
+            continue
+        box = players[index]["bbox_xywh"]
+        if any(box_overlap(box, other) >= .75 for other in occupied):
+            suppressed.add(index)
+            continue
+        eligible.append(index)
+        occupied.append(box)
+
+    candidates, details = defaultdict(dict), {}
+    blocked = set()
+    for index in eligible:
+        box = players[index]["bbox_xywh"]
+        for identity, track in tracks.items():
+            if identity in confirmed:
+                continue
+            elapsed = (frame - track.frame) / fps
+            missed = sample - track.sample > 1
+            if track.uncertain and missed:
+                continue
+            x, y, w, h = track.box
+            vx, vy = track.velocity
+            predicted = [x + vx * min(elapsed, .6), y + vy * min(elapsed, .6), w, h]
             displacement = math.dist(box[:2], predicted[:2]) / max(h, box[3])
             overlap = box_overlap(box, predicted)
-            if displacement > 0.6 + elapsed or not 0.5 <= box[3] / h <= 2:
+            gate = .32 if track.uncertain else (.65 if missed else .65 + elapsed)
+            if displacement > gate or not .5 <= box[3] / h <= 2:
                 continue
             blocked.add(index)
-            references = [feature for _, feature in gallery.get(identity, ())]
-            if not references and track.anchor is not None:
-                references.append(track.anchor)
-            distance = min((appearance_distance(query, ref) for ref in references), default=math.inf)
-            missed = sample - track.sample > 1 or elapsed > 0.35
-            if distance > max_distance * (0.8 if missed else 1) or (missed and displacement > 0.65):
+            trusted = [feature for _, feature in gallery.get(identity, ())]
+            references = trusted or track.references
+            distance = min((appearance_distance(features[index], ref) for ref in references),
+                           default=math.inf)
+            threshold = max_distance * (.72 if track.uncertain else .8 if missed else 1)
+            if distance > threshold:
                 continue
-            score = 0.6 * distance + 0.4 * (displacement + 0.25 * (1 - overlap))
+            score = .6 * distance + .4 * (displacement + .25 * (1 - overlap))
             candidates[index][identity] = score
             details[index, identity] = {
                 "appearance_distance": distance, "motion_distance_box_heights": displacement,
                 "predicted_iou": overlap, "association_cost": score,
+                "camera_compensated": track.compensated and not track.uncertain,
+                "motion_uncertain": track.uncertain, "recovered": missed,
             }
 
     assigned = assign_identities(candidates, manual, math.inf, margin)
-    occupied_boxes = [players[index]["bbox_xywh"] for index, identity in assigned.items() if identity]
-    for index in sorted(features, key=lambda i: (-players[i]["confidence"], i)):
-        box = players[index]["bbox_xywh"]
-        if index in assigned or index in blocked or any(box_overlap(box, other) >= 0.75 for other in occupied_boxes):
+    # Reserve manual IDs across the clip so an automatic seed cannot take one.
+    reserved = set(gallery) | set(confirmed)
+    for index in eligible:
+        if index in assigned or index in blocked or players[index]["confidence"] < start_confidence:
             continue
         identity = f"player_{offset + index + 1:03d}"
-        if identity not in tracks and identity not in assigned.values():
+        if identity not in tracks and identity not in reserved:
             assigned[index] = identity
-            occupied_boxes.append(box)
 
     for index, player in enumerate(players):
         identity = assigned.get(index)
-        status = ("rejected" if index in manual else "unresolved") if identity is None else (
-            "confirmed" if index in manual else "matched" if (index, identity) in details else "seeded"
-        )
-        player.update(identity=identity, identity_status=status, appearance_distance=None)
+        player.update(identity=None, identity_status="unresolved", appearance_distance=None)
         if identity is None:
+            if index in manual:
+                player["identity_status"] = "rejected"
+            elif index in suppressed:
+                player["filter_reason"] = "overlapping_detection"
+            elif player["confidence"] < continue_confidence:
+                player["filter_reason"] = "low_confidence"
+            elif index not in features:
+                player["filter_reason"] = "unusable_crop"
             if candidates.get(index):
                 best = min(candidates[index], key=candidates[index].get)
                 player.update(details[index, best], candidate_identity=best)
             continue
-        player.update(details.get((index, identity), {}))
-        previous = tracks.get(identity)
         box = player["bbox_xywh"]
-        velocity = (0., 0.)
-        if previous and (elapsed := (frame - previous.frame) / fps) <= 1:
-            velocity = tuple((value - last) / elapsed for value, last in zip(box[:2], previous.box[:2]))
-        # Use accepted matches for motion only. Appearance comes from the seed or manual gallery.
-        anchor = features.get(index) if previous is None else previous.anchor
-        tracks[identity] = Track(frame, sample, box, velocity, anchor)
+        track = tracks.get(identity)
+        feature = features.get(index)
+        if track is None:
+            track = tracks[identity] = Track(frame, sample, box, references=[feature] if feature is not None else [])
+        else:
+            evidence = details.get((index, identity), {})
+            player.update(evidence)
+            elapsed = (frame - track.frame) / fps
+            if elapsed > 0 and not track.uncertain:
+                track.velocity = tuple((value - last) / elapsed for value, last in zip(box[:2], track.box[:2]))
+            if (track.state != "tentative" and feature is not None and evidence
+                    and player["confidence"] >= start_confidence and len(candidates[index]) == 1
+                    and sum(identity in row for row in candidates.values()) == 1
+                    and not evidence["motion_uncertain"] and not evidence["recovered"]
+                    and evidence["appearance_distance"] <= .65 * max_distance
+                    and evidence["motion_distance_box_heights"] <= .35):
+                track.references.append(feature)
+                if len(track.references) > 5:
+                    del track.references[1]
+            track.frame, track.sample, track.box = frame, sample, box
+        track.uncertain = track.compensated = False
+        if index in manual:
+            track.state = "active"
+            identity_status = "confirmed"
+        elif track.state == "tentative":
+            track.pending.append(player)
+            if len(track.pending) < confirm_hits:
+                player["identity_status"] = "tentative"
+                continue
+            track.state = "active"
+            identity_status = "matched" if len(track.pending) > 1 else "seeded"
+        else:
+            track.state = "active"
+            identity_status = "matched"
+        for pending in (track.pending if index in manual else track.pending[:-1]):
+            pending.update(identity=identity, identity_status="matched" if pending["appearance_distance"] is not None else "seeded")
+        track.pending.clear()
+        player.update(identity=identity, identity_status=identity_status)
 
 
 def observation(record, index, fps, max_calibration_error, image_size):
@@ -321,10 +404,12 @@ def observation(record, index, fps, max_calibration_error, image_size):
         **{key: player[key] for key in (
             "bbox_xywh", "foot_px", "identity_status", "appearance_distance",
             "motion_distance_box_heights", "predicted_iou", "association_cost", "candidate_identity",
+            "camera_compensated", "motion_uncertain", "recovered", "filter_reason",
         ) if key in player},
         "player_id": player["identity"], "detection_index": index,
         "detection_confidence": player["confidence"],
         "source_frame": record["frame"], "timestamp_s": record["frame"] / fps,
+        "tracking_shot": record.get("tracking_shot", 0),
     }
     error, point = record.get("calibration_error_px"), player.get("pitch_xy_m")
     u, v = player["foot_px"]
@@ -346,7 +431,7 @@ def draw_review(image, record, trails):
         x, y, w, h = player["bbox_xywh"]
         left, top = round(x - w / 2), round(y - h / 2)
         foot = tuple(map(round, player["foot_px"]))
-        label = identity or player["identity_status"]
+        label = f'{identity or player["identity_status"]} | box {index}'
         color = (0, 165, 255)
         if identity is not None:
             digest = hashlib.sha256(identity.encode()).digest()
@@ -355,9 +440,9 @@ def draw_review(image, record, trails):
             for start, end in pairwise(trail):
                 cv2.line(image, start, end, color, 2)
         cv2.rectangle(image, (left, top), (round(x + w / 2), round(y + h / 2)), color, 2)
-        cv2.putText(image, f"{index} {label}", (max(0, left), max(16, top - 4)),
+        cv2.putText(image, label, (max(0, left), max(16, top - 4)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3)
-        cv2.putText(image, f"{index} {label}", (max(0, left), max(16, top - 4)),
+        cv2.putText(image, label, (max(0, left), max(16, top - 4)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
     return current
 
@@ -391,13 +476,75 @@ def clip_records(game, detections, video_path, video):
     return records, metadata, source_digest
 
 
+def read_motion_calibration(path, image_size, max_error):
+    if path is None:
+        return {}
+    with path.open() as source:
+        if json.loads(next(source, "{}")).get("image_size_px") != list(image_size):
+            raise ValueError("Motion calibration image dimensions do not match the clip")
+        projections = {}
+        for row in map(json.loads, source):
+            error = row.get("calibration_error_px")
+            if error is None or not 0 <= error <= max_error:
+                continue
+            forward = np.asarray(row.get("pitch_to_image"), dtype=float)
+            inverse = np.asarray(row.get("image_to_pitch"), dtype=float)
+            if (forward.shape == inverse.shape == (3, 3) and np.isfinite(forward).all()
+                    and np.isfinite(inverse).all()):
+                projections[row["frame"]] = forward, inverse
+        return projections
+
+
 def track_clip(game, detections, players_dir, review, extract, args, video, prepared):
     records, metadata, source_digest = prepared
     fps = video["fps"]
     size = (video["width_px"], video["height_px"])
+    projections = read_motion_calibration(getattr(args, "calibration", None), size,
+                                          args.max_calibration_error_px)
     gallery = build_gallery(game, detections, review, extract)
+    for identity in review["assignments"].values():
+        if identity is not None:
+            gallery.setdefault(identity, [])
     tracks, trajectories, unresolved, trails = {}, defaultdict(list), [], {}
-    offset = 0
+    params = {
+        "start_confidence": getattr(args, "start_confidence", .55),
+        "continue_confidence": getattr(args, "continue_confidence", .30),
+        "confirm_hits": getattr(args, "confirm_hits", 3),
+        "max_gap": getattr(args, "max_gap", 1.75),
+    }
+    previous = None
+    offset = shot = 0
+    events = []
+    for sample, record in enumerate(records):
+        frame = record["frame"]
+        image = cv2.imread(str(game / f"frame_{frame:08d}.png"))
+        if image is None or image.shape[1::-1] != size:
+            raise ValueError(f"Cannot read frame {frame} at the expected video size")
+        current = background(image, record["players"])
+        motion = estimate_motion(previous, current) if previous is not None else {"status": "initial", "matrix": None}
+        if previous is not None and motion["status"] == "uncertain":
+            before = projections.get(records[sample - 1]["frame"])
+            after = projections.get(frame)
+            if before is not None and after is not None:
+                seeded = estimate_motion(previous, current, after[0] @ before[1])
+                if seeded["status"] == "reliable":
+                    motion = seeded
+        source_shot = record.get("shot_id")
+        if sample and source_shot != records[sample - 1].get("shot_id"):
+            motion.update(status="cut", matrix=None, reason="source_shot_change")
+        if motion["status"] == "cut":
+            shot += 1
+        record.update(camera_motion=motion, tracking_shot=shot)
+        events.append({"frame": frame, "timestamp_s": frame / fps, "tracking_shot": shot, **motion})
+        previous = current
+        crops = load_crops(game, record, image)
+        features = dict(zip(crops, extract(list(crops.values())))) if crops else {}
+        manual = {i: review["assignments"][key] for i in range(len(record["players"]))
+                  if (key := f"{frame}:{i}") in review["assignments"]}
+        track_frame(record, sample, offset, features, manual, tracks, gallery, fps,
+                    args.max_distance, args.margin, motion=motion, **params)
+        offset += len(record["players"])
+
     with NamedTemporaryFile(dir=players_dir, suffix=".mp4", delete=False) as handle:
         temporary = Path(handle.name)
     writer = cv2.VideoWriter(str(temporary), cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
@@ -410,13 +557,8 @@ def track_clip(game, detections, players_dir, review, extract, args, video, prep
             image = cv2.imread(str(path))
             if image is None or image.shape[1::-1] != size:
                 raise ValueError(f"Cannot read {path} at the expected video size")
-            crops = load_crops(game, record, image)
-            features = dict(zip(crops, extract(list(crops.values())))) if crops else {}
-            manual = {i: review["assignments"][key] for i in range(len(record["players"]))
-                      if (key := f"{frame}:{i}") in review["assignments"]}
-            track_frame(record, sample, offset, features, manual, tracks, gallery, fps,
-                        args.max_distance, args.margin)
-            offset += len(record["players"])
+            if record["camera_motion"]["status"] == "cut":
+                trails.clear()
             for index in range(len(record["players"])):
                 position = observation(record, index, fps, args.max_calibration_error_px, size)
                 if (identity := position["player_id"]) is None:
@@ -437,7 +579,7 @@ def track_clip(game, detections, players_dir, review, extract, args, video, prep
         **metadata, "video_sha256": source_digest, "source_fps": fps,
         "reid": {
             "detections_sha256": review["detections_sha256"], "device": extract.device,
-            "max_distance": args.max_distance, "margin": args.margin,
+            "max_distance": args.max_distance, "margin": args.margin, **params,
         },
     }
     matches = players_dir / "matches.jsonl"
@@ -454,6 +596,7 @@ def track_clip(game, detections, players_dir, review, extract, args, video, prep
         **header, "players": dict(trajectories), "unresolved": unresolved,
         "max_calibration_error_px": args.max_calibration_error_px,
     })
+    write_json(players_dir / "camera-motion.json", {"frames": events})
     print(f"Saved {len(trajectories)} player trajectories and {len(unresolved)} unassigned observations "
           f"to {players_dir / 'trajectories.json'} and {players_dir / 'review.mp4'}")
 
@@ -462,6 +605,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("game", type=Path, help="Match folder with numbered PNGs and match metadata")
     parser.add_argument("detections", type=Path, help="Folder detector JSON or calibrated detections JSONL")
+    parser.add_argument("--players-dir", type=Path, help="Alternate directory for results and manual review")
     commands = parser.add_subparsers(dest="command", required=True)
     review_frame = commands.add_parser("review", help="List the indexed detections for a frame")
     review_frame.add_argument("frame", type=int)
@@ -485,9 +629,14 @@ def main():
     tracking.add_argument("--max-distance", type=float, default=0.55)
     tracking.add_argument("--margin", type=float, default=0.05, help="Minimum association cost separation")
     tracking.add_argument("--max-calibration-error-px", type=float, default=5)
+    tracking.add_argument("--calibration", type=Path, help="Optional same-clip calibration JSONL to seed difficult camera fits")
+    tracking.add_argument("--start-confidence", type=float, default=.55)
+    tracking.add_argument("--continue-confidence", type=float, default=.30)
+    tracking.add_argument("--confirm-hits", type=int, default=3)
+    tracking.add_argument("--max-gap", type=float, default=1.75, help="Maximum recovery gap in seconds")
     args = parser.parse_args()
 
-    players_dir = args.game / "players"
+    players_dir = args.players_dir or args.game / "players"
     review_path = players_dir / "review.json"
     try:
         game = json.loads((args.game / f"{args.game.name}.json").read_text(encoding="utf-8"))
@@ -522,6 +671,7 @@ def main():
                             "manually_reviewed": key in review["assignments"], "last_run_identity": last_run.get("identity"),
                             **{key: last_run[key] for key in (
                                 "identity_status", "appearance_distance", "association_cost", "candidate_identity",
+                                "camera_compensated", "motion_uncertain", "recovered", "filter_reason",
                             ) if key in last_run},
                         }))
                     return
@@ -541,6 +691,10 @@ def main():
                 raise ValueError("Tracking requires a valid source video FPS")
             if not math.isfinite(args.max_calibration_error_px) or args.max_calibration_error_px < 0:
                 raise ValueError("Maximum calibration error must be finite and non-negative")
+            if not 0 <= args.continue_confidence <= args.start_confidence <= 1:
+                raise ValueError("Confidence thresholds must satisfy 0 <= continue <= start <= 1")
+            if args.confirm_hits < 2 or not math.isfinite(args.max_gap) or args.max_gap <= 0:
+                raise ValueError("Use at least two confirmation hits and a positive, finite recovery gap")
             prepared = clip_records(args.game, args.detections, args.video, video)
         try:
             extract = PRTReID(args.checkpoint)
@@ -550,6 +704,8 @@ def main():
             players_dir.mkdir(parents=True, exist_ok=True)
             print(f"Running local PRTReID tracking on {extract.device}")
             track_clip(args.game, args.detections, players_dir, review, extract, args, video, prepared)
+            if not review_path.exists():
+                write_json(review_path, review)
             return
         fps = None if args.stills else game["video"].get("fps")
         if fps is not None and (not math.isfinite(fps) or fps <= 0):
